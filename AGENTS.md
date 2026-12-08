@@ -40,8 +40,8 @@ Testcontainers, so they need a running Docker daemon. Library targets: every run
 CI job `build` in `.github/workflows/ci.yml`:
 
 ```bash
-dotnet tool restore
-VERSION=$(dotnet gitversion /showvariable SemVer)
+base=$(jq -r '."."' .release-please-manifest.json)
+VERSION="${base}-ci.${GITHUB_RUN_NUMBER}"
 dotnet restore
 dotnet build --no-restore -c Release -p:Version=$VERSION
 dotnet test --no-build -c Release --verbosity normal --collect "XPlat Code Coverage" --settings coverage.runsettings --results-directory TestResults
