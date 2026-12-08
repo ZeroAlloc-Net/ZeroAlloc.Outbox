@@ -13,7 +13,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="xunit" Version="2.9.3" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" PrivateAssets="all" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
     <PackageReference Include="AwesomeAssertions" Version="9.6.0" />
     <!-- MemoryPackStructMessage: a struct format that reads without allocating, for the read-path gate. -->
     <PackageReference Include="MemoryPack" Version="1.22.0" />
