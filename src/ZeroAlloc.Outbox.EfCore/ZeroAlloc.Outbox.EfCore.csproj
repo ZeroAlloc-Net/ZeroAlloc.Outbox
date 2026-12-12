@@ -12,8 +12,10 @@
        EF Core 9 throws TypeLoadException on the first claim once the app resolves EF Core 10.
        ZeroAlloc.ValueObjects.EfCore ships net8.0 and net9.0 only, with an EF Core 9 floor, so it
        takes its net9.0 build and runs on the EF Core 10 referenced here.
-       net11.0 stays on EF Core 10 as well: Npgsql.EntityFrameworkCore.PostgreSQL has no stable
-       EF Core 11 release yet and its 10.x line caps Microsoft.EntityFrameworkCore below 11. -->
+       net11.0 stays on EF Core 10 as well: moving it to EF Core 11 is a major-level change, because
+       a net11.0 app on the Npgsql EF provider 10.x, which caps Microsoft.EntityFrameworkCore below 11,
+       could no longer restore. It waits for the next major, tracked in
+       https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/issues/450. -->
   <ItemGroup>
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.16" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16" />
