@@ -125,8 +125,9 @@ solution and fails when a packed DLL references Roslyn above 5.0.0.
   when precompiled, and this package's own queries never are. `Dashboard.Blazor` is not either, as there
   is no NativeAOT host for Razor components. The reason is written in the Adapters sample csproj. Both are
   exceptions to the org rule that every package works under NativeAOT and has smoke coverage.
-- The EfCore project builds `net10.0` against EF Core 10 and `net11.0` against EF Core 11. The test
-  projects pair each with the matching Npgsql provider: 10.x for `net10.0`, 11.x for `net11.0`.
+- The EfCore project builds both targets against EF Core 10. `net11.0` stays on EF Core 10 because the
+  Npgsql 10.x provider caps EF Core below 11, and moving to EF Core 11 is a major-level change held for
+  the next major (issue 450). The test projects likewise keep the EF Core family and Npgsql on 10.x.
 - The benchmark project targets `net10.0` only, and the AOT smoke samples `net11.0` only. This is how
   the repo is set up, not a defect to fix.
 - Analyzers (Meziantou, Roslynator, ZeroAlloc.Analyzers) and `TreatWarningsAsErrors` apply to every
