@@ -7,16 +7,17 @@
     <Version>0.0.0-local</Version>
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
   </PropertyGroup>
-  <!-- Both targets compile against EF Core 10. EF Core 10 changed the ExecuteUpdateAsync setter
+  <!-- net10.0 compiles against EF Core 10 and net11.0 against EF Core 11, so each target pulls the
+       EF Core line of its own runtime. EF Core 10 changed the ExecuteUpdateAsync setter
        parameter from SetPropertyCalls<T> to UpdateSettersBuilder<T>, so a store built against
        EF Core 9 throws TypeLoadException on the first claim once the app resolves EF Core 10.
        ZeroAlloc.ValueObjects.EfCore ships net8.0 and net9.0 only, with an EF Core 9 floor, so it
-       takes its net9.0 build and runs on the EF Core 10 referenced here.
-       net11.0 stays on EF Core 10 as well: Npgsql.EntityFrameworkCore.PostgreSQL has no stable
-       EF Core 11 release yet and its 10.x line caps Microsoft.EntityFrameworkCore below 11. -->
+       takes its net9.0 build and runs on the EF Core line referenced here. -->
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.16" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\ZeroAlloc.Outbox\ZeroAlloc.Outbox.csproj" />
