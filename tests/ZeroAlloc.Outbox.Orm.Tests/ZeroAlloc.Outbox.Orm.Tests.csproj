@@ -25,7 +25,7 @@
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.50.3" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
-    <PackageReference Include="AdoNet.Async.Adapters" Version="2.0.0" />
+    <PackageReference Include="AdoNet.Async.Adapters" Version="2.0.1" />
     <!-- SQL Server integration fixture: the OFFSET/FETCH spelling and the DDL
          are only provably correct against a real engine. -->
     <PackageReference Include="Testcontainers.MsSql" Version="4.17.0" />
