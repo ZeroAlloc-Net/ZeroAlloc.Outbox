@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.0.4](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/compare/v5.0.3...v5.0.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** split .NET runtime packages per target framework ([48115af](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/commit/48115af101d58a2971759c50a3ff272adbe79c67))
+
 ## [5.0.3](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/compare/v5.0.2...v5.0.3) (2026-11-28)
 
 
