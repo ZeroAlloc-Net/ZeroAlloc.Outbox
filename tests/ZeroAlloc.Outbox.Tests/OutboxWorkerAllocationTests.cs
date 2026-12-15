@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -42,25 +43,16 @@ public sealed class OutboxWorkerAllocationTests
     }
 
     [OptimizedBuildFact]
-    public void IdlePoll_AllocatesNothingBeyondItsScope()
+    public void IdlePoll_AllocatesOnlyItsScope()
     {
         var store = new SyncStore(0);
         using var provider = BuildProvider(store, services =>
             services.AddSingleton<IOutboxTypeDispatcher>(new NoOpDispatcher()));
         var worker = CreateWorker(provider);
-        var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
 
-        // The scope is the store's, and nothing else is needed until something is claimed.
-        AllocationGate.AssertNoMoreThan(
-            Iterations,
-            baseline: () =>
-            {
-                var scope = scopeFactory.CreateAsyncScope();
-                _ = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
-                scope.DisposeAsync().GetAwaiter().GetResult();
-            },
-            candidate: () => RunBatch(worker),
-            "idle poll");
+        // 128 B is the poll's DI scope, which the store's resolution needs; nothing else is
+        // allocated until something is claimed.
+        AllocationGate.AssertBudget(128, Iterations, () => RunBatch(worker), "idle poll");
     }
 
     [OptimizedBuildFact]
@@ -80,7 +72,31 @@ public sealed class OutboxWorkerAllocationTests
             "with no dashboard publisher, recording a dispatch outcome allocates nothing per message");
     }
 
-    private static ServiceProvider BuildProvider(SyncStore store, Action<IServiceCollection> configure)
+    [OptimizedBuildFact]
+    public void DispatchLoop_WithPendingStore_PerMessageAllocation()
+    {
+        var oneStore = new SyncStore(1, pending: true);
+        var manyStore = new SyncStore(33, pending: true);
+        using var oneProvider = BuildProvider(oneStore, services =>
+            services.AddSingleton<IOutboxTypeDispatcher>(new NoOpDispatcher(pending: true)));
+        using var manyProvider = BuildProvider(manyStore, services =>
+            services.AddSingleton<IOutboxTypeDispatcher>(new NoOpDispatcher(pending: true)));
+        var one = CreateWorker(oneProvider);
+        var many = CreateWorker(manyProvider);
+
+        var oneBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(one));
+        var manyBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(many));
+
+        // 32 more messages. Each message awaits a renew, a dispatch and a mark, none of which has
+        // completed when it is awaited, so this is the cost of the worker's own async state: the
+        // state-machine boxes of ProcessEntryAsync and RecordOutcomeAsync.
+        (manyBytes - oneBytes).Should().Be(32 * ExpectedBytesPerPendingMessage);
+    }
+
+    /// <summary>What one message costs the worker when its store and dispatcher suspend on every await.</summary>
+    private const int ExpectedBytesPerPendingMessage = 736;
+
+    private static ServiceProvider BuildProvider(IOutboxStore store, Action<IServiceCollection> configure)
     {
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(store);
@@ -101,20 +117,63 @@ public sealed class OutboxWorkerAllocationTests
             throw new InvalidOperationException("Every call in the batch should complete synchronously.");
     }
 
-    private sealed class NoOpDispatcher : IOutboxTypeDispatcher
+    private sealed class NoOpDispatcher(bool pending = false) : IOutboxTypeDispatcher
     {
+        private readonly InlineSource<bool> _source = new();
+
         public string TypeName => OutboxWorkerAllocationTests.TypeName;
 
-        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct) => ValueTask.CompletedTask;
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+            => pending ? new ValueTask(_source.Start(true), _source.Version) : ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// A value task source that is pending when awaited and completes inside the await's
+    /// registration, on the calling thread. The awaiting method really suspends, so its state
+    /// machine is boxed, yet everything stays on the measured thread. One source serves one
+    /// outstanding operation at a time, which is all the worker does.
+    /// </summary>
+    private sealed class InlineSource<T> : IValueTaskSource<T>, IValueTaskSource
+    {
+        private T _result = default!;
+        private bool _completed;
+
+        public short Version => 0;
+
+        public InlineSource<T> Start(T result)
+        {
+            _result = result;
+            _completed = false;
+            return this;
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+            => _completed ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
+
+        public void OnCompleted(
+            Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            _completed = true;
+            continuation(state);
+        }
+
+        T IValueTaskSource<T>.GetResult(short token) => _result;
+
+        void IValueTaskSource.GetResult(short token)
+        {
+        }
     }
 
     /// <summary>Hands out the same claimed batch on every poll, and every call succeeds synchronously.</summary>
     private sealed class SyncStore : IOutboxStore
     {
         private readonly IReadOnlyList<OutboxEntry> _batch;
+        private readonly bool _pending;
+        private readonly InlineSource<bool> _bool = new();
 
-        public SyncStore(int count)
+        public SyncStore(int count, bool pending = false)
         {
+            _pending = pending;
             var batch = new List<OutboxEntry>(count);
             for (var i = 0; i < count; i++)
             {
@@ -138,18 +197,21 @@ public sealed class OutboxWorkerAllocationTests
         public ValueTask<IReadOnlyList<OutboxEntry>> ClaimPendingAsync(int batchSize, OutboxLease lease, CancellationToken ct)
             => new(_batch);
 
-        public ValueTask<bool> RenewLeaseAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct) => new(true);
+        public ValueTask<bool> RenewLeaseAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct) => Bool();
 
         public ValueTask<int> ReleaseLeasesAsync(IReadOnlyList<OutboxMessageId> ids, OutboxLease lease, CancellationToken ct)
             => new(0);
 
-        public ValueTask<bool> MarkSucceededAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct) => new(true);
+        public ValueTask<bool> MarkSucceededAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct) => Bool();
 
         public ValueTask<bool> MarkFailedAsync(
             OutboxMessageId id, int retryCount, DateTimeOffset nextRetryAt, OutboxLease lease, CancellationToken ct)
-            => new(true);
+            => Bool();
 
         public ValueTask<bool> DeadLetterAsync(OutboxMessageId id, string error, OutboxLease lease, CancellationToken ct)
-            => new(true);
+            => Bool();
+
+        private ValueTask<bool> Bool()
+            => _pending ? new ValueTask<bool>(_bool.Start(true), _bool.Version) : new ValueTask<bool>(true);
     }
 }
