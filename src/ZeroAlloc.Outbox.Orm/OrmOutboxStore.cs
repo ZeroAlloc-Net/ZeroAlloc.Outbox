@@ -220,21 +220,28 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
             (int)OrmOutboxMessageStatus.Pending, now, now + lease.Duration, lease.HostId, batchSize, ct)
             .ConfigureAwait(false);
 
-        var result = new List<OutboxEntry>(rows.Count);
-        foreach (var row in rows)
+        // An idle poll is the common case, and the empty array is shared.
+        if (rows.Count == 0)
+            return Array.Empty<OutboxEntry>();
+
+        // One array, filled in place: neither RETURNING nor OUTPUT promises an order, so it is
+        // sorted oldest-first here.
+        var result = new OutboxEntry[rows.Count];
+        for (var i = 0; i < result.Length; i++)
         {
-            result.Add(new OutboxEntry
+            var row = rows[i];
+            result[i] = new OutboxEntry
             {
                 Id = new OutboxMessageId(row.Id),
                 TypeName = row.TypeName,
                 RawPayload = row.Payload,
                 RetryCount = row.RetryCount,
                 CreatedAt = row.CreatedAt,
-            });
+            };
         }
 
-        // Neither RETURNING nor OUTPUT promises an order, so restore oldest-first here.
-        result.Sort(static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
+        if (result.Length > 1)
+            Array.Sort(result, static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
         return result;
     }
 

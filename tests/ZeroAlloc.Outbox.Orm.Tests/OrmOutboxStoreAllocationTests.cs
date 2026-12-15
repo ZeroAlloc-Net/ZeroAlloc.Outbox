@@ -152,6 +152,47 @@ public sealed class OrmOutboxStoreAllocationTests
         (withScope - scopeOnly).Should().BeLessThan(300, "the store and its repository, with no SQL strings");
     }
 
+    // A lease that is over as soon as it is taken, so every claim finds the same rows again.
+    private static readonly OutboxLease s_instantLease = new("alloc-test", TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(0, 0L)]
+    [InlineData(10, 824L)]
+    public async Task ClaimPending_Adds_Nothing_To_The_Repository_But_The_Entries(int rows, long expected)
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+        var repo = OutboxStatements.Create(OutboxOrmDialect.Sqlite, connection, OrmOutboxOptions.DefaultTableName, false);
+        for (var i = 0; i < rows; i++)
+            await store.EnqueueAsync("Test.Cmd", new byte[] { 1, 2, 3 }, transaction: null, CancellationToken.None);
+
+        // The repository's own reading of the rows is the ORM's cost. What the store adds is the
+        // entries it hands the worker.
+        // Each is measured in three rounds and keeps its least reading: the gate can return a reading
+        // that still holds a few bytes of tier-up work from another thread.
+        var repoBytes = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var claim = repo.ClaimPendingAsync(0, now, now, "alloc-test", 64, CancellationToken.None);
+            if (!claim.IsCompletedSuccessfully || claim.Result.Count != rows)
+                throw new InvalidOperationException("SQLite should complete the claim synchronously and find every row.");
+        }));
+        var storeBytes = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
+        {
+            var claim = store.ClaimPendingAsync(64, s_instantLease, CancellationToken.None);
+            if (!claim.IsCompletedSuccessfully || claim.Result.Count != rows)
+                throw new InvalidOperationException("SQLite should complete the claim synchronously and find every row.");
+        }));
+
+        // The entries: one array of 10 references, 104 B, plus one 72 B object per row. It was 896 B
+        // for 10 rows and 32 B for none while the store built a List and copied into it.
+        (storeBytes - repoBytes).Should().Be(expected);
+    }
+
+    private static long Least(Func<long> measure) => Math.Min(measure(), Math.Min(measure(), measure()));
+
     private static long Measure(Func<ValueTask> enqueue) =>
         AllocationGate.MeasureBytesPerCall(10, () => Run(enqueue));
 
