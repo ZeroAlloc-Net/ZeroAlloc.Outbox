@@ -21,8 +21,10 @@ public sealed class OutboxOptions
     /// How long a claim on a message lasts, and how far each renewal extends it. Default: 5 minutes.
     /// </summary>
     /// <remarks>
-    /// The worker renews the lease right before dispatching each message, so this must exceed
-    /// the slowest single dispatch, not the whole batch. When a dispatch outlives it, another
+    /// The worker renews the lease right before dispatching each message once a quarter of it has
+    /// run since the claim, and relies on the claim's own lease before that. A dispatch therefore
+    /// always has at least three quarters of this duration, so it must exceed the slowest single
+    /// dispatch by a third, not the whole batch. When a dispatch outlives it, another
     /// host may claim and dispatch the same message. Must be greater than zero and at most
     /// one day.
     /// </remarks>

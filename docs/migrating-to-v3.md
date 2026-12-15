@@ -86,7 +86,7 @@ for the pattern.
 
 | Option | Default | Notes |
 |---|---|---|
-| `LeaseDuration` | 5 minutes | Must be greater than zero and at most one day, and must exceed your slowest single dispatch — the worker renews it per message, not per batch, so it only has to outlast one dispatch. |
+| `LeaseDuration` | 5 minutes | Must be greater than zero and at most one day, and must exceed your slowest single dispatch by a third — the worker renews it per message, once a quarter of it has run, not per batch, so it only has to outlast one dispatch. |
 | `HostId` | `"{MachineName}:{guid}"`, generated once per process | Must not be empty or whitespace, and at most 128 characters. Several `IHost`s in one process share this default, so set it explicitly when that's the case, or every one of them will treat the others' leases as its own. |
 
 The existing options are now validated too. A `BatchSize` of zero or less, a `MaxAttempts` below 1

@@ -156,12 +156,16 @@ public sealed class OutboxWorkerTests
         var store = new ScriptedStore([lost, kept]) { LostLease = lost.Id, Last = kept.Id };
         var dispatched = new List<OutboxMessageId>();
 
-        using var host = BuildHost(store, services => services.AddSingleton<IOutboxTypeDispatcher>(
-            new TestDispatcher("LeaseLost.Ping", (payload, _) =>
-            {
-                lock (dispatched) dispatched.Add(new OutboxMessageId(new Guid(payload.Span)));
-                return ValueTask.CompletedTask;
-            })));
+        using var host = BuildHost(store, services =>
+        {
+            RenewEveryMessage(services);
+            services.AddSingleton<IOutboxTypeDispatcher>(
+                new TestDispatcher("LeaseLost.Ping", (payload, _) =>
+                {
+                    lock (dispatched) dispatched.Add(new OutboxMessageId(new Guid(payload.Span)));
+                    return ValueTask.CompletedTask;
+                }));
+        });
 
         await host.StartAsync();
         await store.Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -179,8 +183,12 @@ public sealed class OutboxWorkerTests
         var kept = NewEntry("MyApp.Ping");
         var store = new ScriptedStore([lost, kept]) { LostLease = lost.Id, Last = kept.Id };
 
-        using var host = BuildHost(store, services => services.AddSingleton<IOutboxTypeDispatcher>(
-            new TestDispatcher("MyApp.Ping", (_, _) => ValueTask.CompletedTask)));
+        using var host = BuildHost(store, services =>
+        {
+            RenewEveryMessage(services);
+            services.AddSingleton<IOutboxTypeDispatcher>(
+                new TestDispatcher("MyApp.Ping", (_, _) => ValueTask.CompletedTask));
+        });
 
         await host.StartAsync();
         await store.Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -394,12 +402,16 @@ public sealed class OutboxWorkerTests
 
         using var host = BuildHost(store, services =>
         {
+            // The lease is renewed once a quarter of it has run, 150 ms here. The first message takes
+            // longer than that, so the renewal of the second one is the call that fails.
             services.PostConfigure<OutboxOptions>(o =>
             {
-                o.LeaseDuration = TimeSpan.FromMinutes(10);
+                o.LeaseDuration = TimeSpan.FromMilliseconds(600);
                 o.PollingInterval = TimeSpan.FromMinutes(10);
             });
-            foreach (var type in new[] { "RenewError.First", "RenewError.Second", "RenewError.Third" })
+            services.AddSingleton<IOutboxTypeDispatcher>(new TestDispatcher(
+                "RenewError.First", async (_, _) => await Task.Delay(250).ConfigureAwait(false)));
+            foreach (var type in new[] { "RenewError.Second", "RenewError.Third" })
             {
                 services.AddSingleton<IOutboxTypeDispatcher>(new TestDispatcher(
                     type, (_, _) => ValueTask.CompletedTask));
@@ -637,6 +649,13 @@ public sealed class OutboxWorkerTests
         store.Marked.Should().Equal(entry.Id);
         store.Failed.Should().BeEmpty();
     }
+
+    /// <summary>
+    /// A lease this short is past its first quarter, one tick, by the time the first message is reached, so
+    /// the worker renews before every message, the way a batch that has run a while does.
+    /// </summary>
+    private static void RenewEveryMessage(IServiceCollection services)
+        => services.PostConfigure<OutboxOptions>(o => o.LeaseDuration = TimeSpan.FromTicks(4));
 
     private static IHost BuildHost(IOutboxStore store, Action<IServiceCollection> configure)
         => new HostBuilder()
