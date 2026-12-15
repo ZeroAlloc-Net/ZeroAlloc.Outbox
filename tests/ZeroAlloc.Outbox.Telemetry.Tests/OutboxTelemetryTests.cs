@@ -33,6 +33,28 @@ public class OutboxTelemetryTests
     }
 
     [Fact]
+    public async Task WithTelemetry_DecoratesTheKeyedRegistrationAndKeepsItKeyed()
+    {
+        using var listener = new TestActivityListener("ZeroAlloc.Outbox");
+        var fake = new FakeDispatcher();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        var builder = services.AddOutbox();
+        builder.Services.AddTransient<IOutboxTypeDispatcher>(_ => fake);
+        builder.Services.AddKeyedTransient<IOutboxTypeDispatcher>("Fake", (_, _) => fake);
+        builder.WithTelemetry();
+
+        services.Count(d => d.ServiceType == typeof(IOutboxTypeDispatcher) && !d.IsKeyedService).Should().Be(1);
+        var sp = services.BuildServiceProvider();
+        var keyed = sp.GetRequiredKeyedService<IOutboxTypeDispatcher>("Fake");
+
+        await keyed.DispatchAsync(ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+
+        listener.StoppedActivities.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task WithTelemetry_InnerThrows_RecordsErrorStatus()
     {
         using var listener = new TestActivityListener("ZeroAlloc.Outbox");

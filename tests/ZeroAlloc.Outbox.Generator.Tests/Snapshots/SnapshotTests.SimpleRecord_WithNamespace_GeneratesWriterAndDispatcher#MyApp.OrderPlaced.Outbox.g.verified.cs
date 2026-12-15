@@ -74,6 +74,7 @@ public static partial class OutboxServiceCollectionExtensions
                     sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));
             builder.Services.TryAddEnumerable(
                 ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, OrderPlacedOutboxTypeDispatcher>());
+            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, OrderPlacedOutboxTypeDispatcher>("MyApp.OrderPlaced");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.OrderPlaced>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.OrderPlaced>>();
         }
@@ -81,6 +82,7 @@ public static partial class OutboxServiceCollectionExtensions
         {
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::MyApp.OrderPlaced>, OrderPlacedOutboxWriter>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, OrderPlacedOutboxTypeDispatcher>();
+            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, OrderPlacedOutboxTypeDispatcher>("MyApp.OrderPlaced");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.OrderPlaced>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.OrderPlaced>>();
         }

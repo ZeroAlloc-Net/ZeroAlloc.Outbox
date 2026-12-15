@@ -70,6 +70,22 @@ public sealed class OutboxWorkerService : BackgroundService
     private Dictionary<string, int>? _dispatcherIndex;
 
     /// <summary>
+    /// The type names whose dispatcher the container can build on its own, by key. The generator
+    /// registers each dispatcher a second time keyed by its type name. The first batch that claims
+    /// anything keeps a name here only when that keyed registration builds the same dispatcher the
+    /// sequence holds for it, so a dispatcher the application replaced or decorated, or one
+    /// registered by hand without a key, is still resolved through the sequence.
+    /// </summary>
+    private HashSet<string>? _keyedTypeNames;
+
+    /// <summary>
+    /// The dispatchers of the batch being processed, by type name, with null for a type that has
+    /// none. Filled before the first entry is dispatched and emptied when the batch ends, so no
+    /// dispatcher outlives the scope that built it. The worker runs one batch at a time.
+    /// </summary>
+    private readonly Dictionary<string, IOutboxTypeDispatcher?> _batchDispatchers = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// The budget of the outcome being recorded, reused from one message to the next. The worker
     /// handles one message at a time, so only one budget is ever running.
     /// </summary>
@@ -198,12 +214,12 @@ public sealed class OutboxWorkerService : BackgroundService
             var publisher = _pipeline is null
                 ? services.GetService<IOutboxDashboardEventPublisher>()
                 : services.GetKeyedService<IOutboxDashboardEventPublisher>(_pipeline);
-            var dispatchers = ResolveDispatchers(services);
+            ResolveDispatchers(services, entries);
 
             while (progress.Next < entries.Count)
             {
                 ct.ThrowIfCancellationRequested();
-                await ProcessEntryAsync(store, publisher, dispatchers, entries, progress, lease, ct).ConfigureAwait(false);
+                await ProcessEntryAsync(store, publisher, entries, progress, lease, ct).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -215,20 +231,78 @@ public sealed class OutboxWorkerService : BackgroundService
             await ReleaseUnfinishedAsync(store, entries, progress.Next, lease, ex, ct).ConfigureAwait(false);
             throw;
         }
+        finally
+        {
+            _batchDispatchers.Clear();
+        }
     }
 
     /// <summary>
-    /// Resolves the dispatchers of one batch, in its scope, as an array the batch looks up
-    /// through <see cref="_dispatcherIndex"/>.
+    /// Resolves, in the batch's scope, the dispatchers of the type names the batch carries, into
+    /// <see cref="_batchDispatchers"/>.
     /// </summary>
-    private IOutboxTypeDispatcher[] ResolveDispatchers(IServiceProvider services)
+    /// <remarks>
+    /// A type name with a keyed registration costs one dispatcher, however many types are
+    /// registered. Any other name is looked up in the whole sequence, which is resolved at most
+    /// once per batch. The first batch resolves the whole sequence, to learn which names are keyed.
+    /// </remarks>
+    private void ResolveDispatchers(IServiceProvider services, IReadOnlyList<OutboxEntry> entries)
+    {
+        IOutboxTypeDispatcher[]? all = null;
+        if (_keyedTypeNames is null)
+        {
+            all = ResolveAllDispatchers(services);
+            _dispatcherIndex ??= BuildDispatcherIndex(all);
+            _keyedTypeNames = FindKeyedTypeNames(services, all, _dispatcherIndex);
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var typeName = entries[i].TypeName;
+            if (_batchDispatchers.ContainsKey(typeName))
+                continue;
+
+            IOutboxTypeDispatcher? dispatcher;
+            if (all is null && _keyedTypeNames.Contains(typeName))
+            {
+                dispatcher = services.GetRequiredKeyedService<IOutboxTypeDispatcher>(typeName);
+            }
+            else
+            {
+                all ??= ResolveAllDispatchers(services);
+                _ = TryGetDispatcher(all, typeName, out dispatcher);
+            }
+
+            _batchDispatchers[typeName] = dispatcher;
+        }
+    }
+
+    private static IOutboxTypeDispatcher[] ResolveAllDispatchers(IServiceProvider services)
     {
         var resolved = services.GetRequiredService<IEnumerable<IOutboxTypeDispatcher>>();
 
         // The default container resolves a sequence as an array; any other enumerable is copied once.
-        var dispatchers = resolved as IOutboxTypeDispatcher[] ?? resolved.ToArray();
-        _dispatcherIndex ??= BuildDispatcherIndex(dispatchers);
-        return dispatchers;
+        return resolved as IOutboxTypeDispatcher[] ?? resolved.ToArray();
+    }
+
+    private static HashSet<string> FindKeyedTypeNames(
+        IServiceProvider services, IOutboxTypeDispatcher[] dispatchers, Dictionary<string, int> index)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (services is not IKeyedServiceProvider keyed)
+            return names;
+
+        foreach (var (typeName, position) in index)
+        {
+            if (keyed.GetKeyedService(typeof(IOutboxTypeDispatcher), typeName) is IOutboxTypeDispatcher candidate
+                && candidate.GetType() == dispatchers[position].GetType()
+                && string.Equals(candidate.TypeName, typeName, StringComparison.Ordinal))
+            {
+                names.Add(typeName);
+            }
+        }
+
+        return names;
     }
 
     /// <summary>
@@ -319,7 +393,6 @@ public sealed class OutboxWorkerService : BackgroundService
     private async ValueTask ProcessEntryAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
-        IOutboxTypeDispatcher[] dispatchers,
         IReadOnlyList<OutboxEntry> entries,
         BatchProgress progress,
         OutboxLease lease,
@@ -342,7 +415,7 @@ public sealed class OutboxWorkerService : BackgroundService
             return;
         }
 
-        if (!TryGetDispatcher(dispatchers, entry.TypeName, out var dispatcher))
+        if (!_batchDispatchers.TryGetValue(entry.TypeName, out var dispatcher) || dispatcher is null)
         {
             await DeadLetterMissingDispatcherAsync(store, publisher, entry, lease, ct).ConfigureAwait(false);
             progress.Next++;

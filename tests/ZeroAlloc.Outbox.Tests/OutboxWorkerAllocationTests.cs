@@ -42,6 +42,62 @@ public sealed class OutboxWorkerAllocationTests
         resolutions.Should().Be(0, "an idle poll has nothing to dispatch");
     }
 
+    [Fact]
+    public void Batch_BuildsOnlyTheDispatchersOfTheTypesItCarries()
+    {
+        var built = new Dictionary<string, int>(StringComparer.Ordinal);
+        using var provider = BuildProvider(new SyncStore(3), services =>
+        {
+            // Registered the way the generator does it: once plain and once keyed by type name.
+            foreach (var name in new[] { TypeName, "MyApp.Other", "MyApp.Another" })
+            {
+                services.AddTransient<IOutboxTypeDispatcher>(_ => Build(name));
+                services.AddKeyedTransient<IOutboxTypeDispatcher>(name, (_, _) => Build(name));
+            }
+
+            IOutboxTypeDispatcher Build(string name)
+            {
+                built[name] = built.GetValueOrDefault(name) + 1;
+                return new NamedDispatcher(name, () => { });
+            }
+        });
+        var worker = CreateWorker(provider);
+
+        RunBatch(worker);
+        var afterFirst = new Dictionary<string, int>(built, StringComparer.Ordinal);
+        RunBatch(worker);
+        RunBatch(worker);
+
+        // The first batch builds every dispatcher once to learn which ones the container can build by key.
+        afterFirst["MyApp.Other"].Should().BeGreaterThan(0);
+        built["MyApp.Other"].Should().Be(afterFirst["MyApp.Other"], "no later batch carries that type");
+        built["MyApp.Another"].Should().Be(afterFirst["MyApp.Another"]);
+        built[TypeName].Should().Be(afterFirst[TypeName] + 2, "each later batch builds the one dispatcher it needs");
+    }
+
+    [Fact]
+    public void Batch_UsesTheDispatcherTheApplicationReplacedAGeneratedOneWith()
+    {
+        var generated = 0;
+        var replacement = 0;
+        using var provider = BuildProvider(new SyncStore(1), services =>
+        {
+            services.AddTransient<IOutboxTypeDispatcher>(_ => new NamedDispatcher(TypeName, () => generated++));
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(
+                TypeName, (_, _) => new NamedDispatcher(TypeName, () => generated++));
+
+            // Registered later, so it wins the plain sequence; the keyed registration knows nothing of it.
+            services.AddTransient<IOutboxTypeDispatcher>(_ => new ReplacementDispatcher(() => replacement++));
+        });
+        var worker = CreateWorker(provider);
+
+        RunBatch(worker);
+        RunBatch(worker);
+
+        replacement.Should().Be(2);
+        generated.Should().Be(0);
+    }
+
     [OptimizedBuildFact]
     public void IdlePoll_AllocatesOnlyItsScope()
     {
@@ -93,6 +149,58 @@ public sealed class OutboxWorkerAllocationTests
         (manyBytes - oneBytes).Should().Be(0);
     }
 
+    [OptimizedBuildFact]
+    public void DispatchLoop_ResolvesOnlyTheTypesInTheBatch()
+    {
+        // The three types are the generator's own output, registered the way a consumer does.
+        var typeName = new StructEnqueueMessageOutboxTypeDispatcher(new DefaultSerializer(), new NoOpMessageDispatcher())
+            .TypeName;
+        using var oneProvider = BuildGeneratedProvider(new SyncStore(5, typeName: typeName),
+            builder => builder.AddStructEnqueueMessageOutbox());
+        using var threeProvider = BuildGeneratedProvider(new SyncStore(5, typeName: typeName),
+            builder => builder.AddStructEnqueueMessageOutbox().AddClassEnqueueMessageOutbox()
+                .AddMemoryPackStructMessageOutbox());
+        var one = CreateWorker(oneProvider);
+        var three = CreateWorker(threeProvider);
+
+        var oneBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(one));
+        var threeBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(three));
+
+        // Registering two more message types costs a batch that does not carry them nothing.
+        (threeBytes - oneBytes).Should().Be(0);
+    }
+
+    private static ServiceProvider BuildGeneratedProvider(IOutboxStore store, Action<IOutboxBuilder> register)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer>(new DefaultSerializer());
+        services.AddSingleton<IOutboxDispatcher<StructEnqueueMessage>>(new NoOpMessageDispatcher());
+        services.AddSingleton<IOutboxDispatcher<ClassEnqueueMessage>>(new NoOpMessageDispatcher());
+        services.AddSingleton<IOutboxDispatcher<MemoryPackStructMessage>>(new NoOpMessageDispatcher());
+        register(services.AddOutbox());
+        return services.BuildServiceProvider();
+    }
+
+    /// <summary>Hands out default values: the dispatch under test does not read the message.</summary>
+    private sealed class DefaultSerializer : IOutboxSerializer
+    {
+        public ReadOnlyMemory<byte> Serialize<T>(T value) => ReadOnlyMemory<byte>.Empty;
+
+        public T Deserialize<T>(ReadOnlyMemory<byte> data) => default!;
+    }
+
+    private sealed class NoOpMessageDispatcher
+        : IOutboxDispatcher<StructEnqueueMessage>, IOutboxDispatcher<ClassEnqueueMessage>,
+            IOutboxDispatcher<MemoryPackStructMessage>
+    {
+        public ValueTask DispatchAsync(StructEnqueueMessage message, CancellationToken ct) => ValueTask.CompletedTask;
+
+        public ValueTask DispatchAsync(ClassEnqueueMessage message, CancellationToken ct) => ValueTask.CompletedTask;
+
+        public ValueTask DispatchAsync(MemoryPackStructMessage message, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
     private static ServiceProvider BuildProvider(IOutboxStore store, Action<IServiceCollection> configure)
     {
         var services = new ServiceCollection();
@@ -122,6 +230,28 @@ public sealed class OutboxWorkerAllocationTests
 
         public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
             => pending ? new ValueTask(_source.Start(true), _source.Version) : ValueTask.CompletedTask;
+    }
+
+    private sealed class NamedDispatcher(string typeName, Action onDispatch) : IOutboxTypeDispatcher
+    {
+        public string TypeName => typeName;
+
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+        {
+            onDispatch();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ReplacementDispatcher(Action onDispatch) : IOutboxTypeDispatcher
+    {
+        public string TypeName => OutboxWorkerAllocationTests.TypeName;
+
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+        {
+            onDispatch();
+            return ValueTask.CompletedTask;
+        }
     }
 
     /// <summary>
@@ -168,7 +298,7 @@ public sealed class OutboxWorkerAllocationTests
         private readonly bool _pending;
         private readonly InlineSource<bool> _bool = new();
 
-        public SyncStore(int count, bool pending = false)
+        public SyncStore(int count, bool pending = false, string typeName = OutboxWorkerAllocationTests.TypeName)
         {
             _pending = pending;
             var batch = new List<OutboxEntry>(count);
@@ -177,7 +307,7 @@ public sealed class OutboxWorkerAllocationTests
                 batch.Add(new OutboxEntry
                 {
                     Id = OutboxMessageId.New(),
-                    TypeName = OutboxWorkerAllocationTests.TypeName,
+                    TypeName = typeName,
                     RawPayload = [1],
                     RetryCount = 0,
                     CreatedAt = DateTimeOffset.UnixEpoch,

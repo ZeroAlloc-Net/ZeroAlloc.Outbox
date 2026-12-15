@@ -21,7 +21,7 @@ internal static class OutboxCodeWriter
         AppendFileHeader(sb, model.Namespace);
         AppendWriter(sb, typeFqn, writerName, model.TypeFqn);
         AppendDispatcher(sb, typeFqn, dispatcherName, model.TypeFqn);
-        AppendDiExtension(sb, typeFqn, writerName, dispatcherName, diMethodName);
+        AppendDiExtension(sb, typeFqn, writerName, dispatcherName, diMethodName, model.TypeFqn);
 
         ctx.AddSource(model.HintName, SourceText.From(sb.ToString(), Encoding.UTF8));
     }
@@ -56,10 +56,12 @@ internal static class OutboxCodeWriter
         sb.AppendLine($"    public static global::ZeroAlloc.Outbox.IOutboxBuilder {DiExtensionMethodName(definition.TypeName)}(");
         sb.AppendLine("        this global::ZeroAlloc.Outbox.IOutboxBuilder builder)");
         sb.AppendLine("    {");
-        var registrations = new System.Collections.Generic.List<(string, string, string)>(messages.Count);
+        var registrations = new System.Collections.Generic.List<(string, string, string, string)>(messages.Count);
         foreach (var message in messages)
         {
-            registrations.Add((message.Reference, WriterClassName(message.Identifier), DispatcherClassName(message.Identifier)));
+            registrations.Add((
+                message.Reference, WriterClassName(message.Identifier), DispatcherClassName(message.Identifier),
+                message.StoredName));
         }
         AppendRegistrations(sb, registrations);
         sb.AppendLine("        return builder;");
@@ -146,7 +148,8 @@ internal static class OutboxCodeWriter
         string typeFqn,
         string writerName,
         string dispatcherName,
-        string diMethodName)
+        string diMethodName,
+        string typeKey)
     {
         sb.AppendLine("public static partial class OutboxServiceCollectionExtensions");
         sb.AppendLine("{");
@@ -157,7 +160,7 @@ internal static class OutboxCodeWriter
         sb.AppendLine($"    public static global::ZeroAlloc.Outbox.IOutboxBuilder {diMethodName}(");
         sb.AppendLine("        this global::ZeroAlloc.Outbox.IOutboxBuilder builder)");
         sb.AppendLine("    {");
-        AppendRegistrations(sb, [(typeFqn, writerName, dispatcherName)]);
+        AppendRegistrations(sb, [(typeFqn, writerName, dispatcherName, typeKey)]);
         sb.AppendLine("        return builder;");
         sb.AppendLine("    }");
         sb.AppendLine("}");
@@ -176,15 +179,17 @@ internal static class OutboxCodeWriter
     /// Writes the body of an <c>Add{Name}Outbox</c> method. On the default pipeline's builder it
     /// registers exactly what it always did. On a named pipeline's builder it registers each writer
     /// keyed by the pipeline's name, built on that pipeline's keyed store, and each type dispatcher
-    /// only when that dispatcher is not registered yet, since dispatchers are shared.
+    /// only when that dispatcher is not registered yet, since dispatchers are shared. Each type
+    /// dispatcher is registered a second time keyed by its stored type name, so the worker can build
+    /// the dispatchers of the types in a batch and no others.
     /// </summary>
     private static void AppendRegistrations(
         StringBuilder sb,
-        System.Collections.Generic.IReadOnlyList<(string TypeFqn, string WriterName, string DispatcherName)> registrations)
+        System.Collections.Generic.IReadOnlyList<(string TypeFqn, string WriterName, string DispatcherName, string TypeKey)> registrations)
     {
         sb.AppendLine("        if (builder is global::ZeroAlloc.Outbox.INamedOutboxBuilder named)");
         sb.AppendLine("        {");
-        foreach (var (typeFqn, writerName, dispatcherName) in registrations)
+        foreach (var (typeFqn, writerName, dispatcherName, typeKey) in registrations)
         {
             sb.AppendLine($"            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxWriter<{typeFqn}>>(");
             sb.AppendLine("                named.Name,");
@@ -193,15 +198,17 @@ internal static class OutboxCodeWriter
             sb.AppendLine("                    sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));");
             sb.AppendLine("            builder.Services.TryAddEnumerable(");
             sb.AppendLine($"                ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, {dispatcherName}>());");
+            sb.AppendLine($"            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, {dispatcherName}>(\"{typeKey}\");");
             AppendDefaultDispatcher(sb, typeFqn, "            ");
         }
         sb.AppendLine("        }");
         sb.AppendLine("        else");
         sb.AppendLine("        {");
-        foreach (var (typeFqn, writerName, dispatcherName) in registrations)
+        foreach (var (typeFqn, writerName, dispatcherName, typeKey) in registrations)
         {
             sb.AppendLine($"            builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<{typeFqn}>, {writerName}>();");
             sb.AppendLine($"            builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, {dispatcherName}>();");
+            sb.AppendLine($"            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, {dispatcherName}>(\"{typeKey}\");");
             AppendDefaultDispatcher(sb, typeFqn, "            ");
         }
         sb.AppendLine("        }");
