@@ -118,9 +118,9 @@ public sealed class OutboxWorkerService : BackgroundService
     /// Builds every <see cref="IOutboxTypeDispatcher"/> once, then starts the poll loop.
     /// </summary>
     /// <remarks>
-    /// Every batch that claims anything resolves all the dispatchers, so one that cannot be
-    /// built would fail every such batch forever. Building them here fails the host start instead,
-    /// with the dispatcher's own exception, such as the one for a missing
+    /// A batch that claims anything builds the dispatchers of the types it carries, and one that
+    /// cannot be built would fail every such batch forever. Building them all here fails the host
+    /// start instead, with the dispatcher's own exception, such as the one for a missing
     /// <see cref="IOutboxSerializer"/>. For the same reason a named pipeline without a store
     /// fails the host start.
     /// </remarks>

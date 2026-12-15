@@ -99,6 +99,28 @@ public sealed class OutboxWorkerAllocationTests
     }
 
     [OptimizedBuildFact]
+    public void PollOf50_AllocatesOnlyItsScopeItsDispatcherAndItsProgress()
+    {
+        // The registration the generator emits: the dispatcher transient, plain and keyed by type name.
+        using var provider = BuildProvider(new SyncStore(50), services =>
+        {
+            services.AddTransient<IOutboxTypeDispatcher>(_ => new NamedDispatcher(TypeName, static () => { }));
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(
+                TypeName, static (_, _) => new NamedDispatcher(TypeName, static () => { }));
+        });
+        var worker = CreateWorker(provider);
+        RunBatch(worker); // the first batch builds every dispatcher once, to learn which are keyed
+
+        var bytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(worker));
+
+        // 128 B for the poll's scope, 32 B for the dispatcher the batch carries, and 32 B for the
+        // batch's progress cursor. Nothing is allocated per entry, and the figure does not grow
+        // with the number of registered types. It was 216 B while every batch resolved the whole
+        // sequence into an array. docs/performance.md quotes this figure.
+        bytes.Should().Be(192);
+    }
+
+    [OptimizedBuildFact]
     public void IdlePoll_AllocatesOnlyItsScope()
     {
         var store = new SyncStore(0);

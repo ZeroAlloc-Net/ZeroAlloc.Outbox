@@ -10,9 +10,10 @@ sidebar_position: 10
 
 The "ZeroAlloc" name refers to the dispatch path:
 
-- The `IOutboxTypeDispatcher` implementation is generated at compile time — no `Dictionary<string, Delegate>`, no `MethodInfo.Invoke`, no generic instantiation at runtime.
+- The `IOutboxTypeDispatcher` implementation is generated at compile time — no `Dictionary<string, Delegate>`, no `MethodInfo.Invoke`, no generic instantiation at runtime. The generator registers each one plain and keyed by its type name, so the worker builds only the dispatchers of the types a batch carries.
 - The type discriminator (`TypeName` string) is a compile-time constant in the generated class — no string formatting on the hot path.
 - Deserialization allocates what the message itself needs, such as a class instance and its strings, but the infrastructure around it does not. A struct message is not boxed.
+- The worker allocates per poll and per batch, not per message: the poll's DI scope, the dispatchers of the types in the batch, and the batch's progress cursor. `OutboxWorkerAllocationTests` asserts that a message adds 0 B, also when the store and the dispatcher suspend on every call.
 
 ## Enqueue serialization
 
@@ -57,7 +58,7 @@ The `[OutboxMessage]` attribute and the generator are pure Roslyn — there is n
 
 | Concern | Reflection-based | ZeroAlloc.Outbox (generated) |
 |---------|-----------------|------------------------------|
-| Dispatcher lookup | `Dictionary<Type, MethodInfo>` | `Dictionary<string, IOutboxTypeDispatcher>` (value-type entries) |
+| Dispatcher lookup | `Dictionary<Type, MethodInfo>` | A keyed DI registration per type name, resolved for the types in the batch, and a `Dictionary<string, IOutboxTypeDispatcher>` the worker fills per batch |
 | Deserialization call | `MethodInfo.MakeGenericMethod(...).Invoke(...)` | Direct generic call in generated class |
 | DI registration | `services.AddTransient(typeof(IDispatcher<>), ...)` | `services.AddTransient<IOutboxTypeDispatcher, OrderPlacedTypeDispatcher>()` |
 | AOT safe | No | Yes |
@@ -69,14 +70,19 @@ The worker creates one `IServiceScope` per batch cycle, not per entry. For a bat
 
 The head-to-head dispatch tick below claims and marks, but does not renew, so its figures leave out that per-entry renewal round trip. They measure the abstraction overhead of the claim and mark path, not the full cost of a worker cycle.
 
-`DispatchLoopBenchmark` measures one poll of `OutboxWorkerService` against a store and a dispatcher that complete synchronously and allocate nothing, so every byte is the worker's own. Same run as the head-to-head below.
+`OutboxWorkerAllocationTests` measures one poll of `OutboxWorkerService` against a store and a dispatcher that allocate nothing, so every byte is the worker's own. The dispatcher is registered as the generator registers it, transient, plain and keyed. The figures are the tests' exact assertions.
 
 | Poll | Allocated |
 |---|---:|
 | Idle, nothing claimed | 128 B, the poll's DI scope |
-| Claims and dispatches 50 entries | 3,269 B |
+| Claims and dispatches 50 entries | 192 B: the scope, the one dispatcher the batch carries, and the batch's progress cursor |
+| The same, with a store and dispatcher that suspend on every call | 192 B: the per-message state machines are pooled |
 
-The idle poll creates the scope because a scoped store, such as the EF Core one, can only be resolved inside it; it resolves no dispatcher. `OutboxWorkerAllocationTests` asserts that an idle poll allocates nothing beyond that scope.
+A batch costs the same however many message types are registered, since only the dispatchers of the types it carries are built. The poll before this change allocated 216 B for the same 50 entries with one registered type, and 80 B more for each two further registered types.
+
+The idle poll creates the scope because a scoped store, such as the EF Core one, can only be resolved inside it; it resolves no dispatcher. `DispatchLoopBenchmark` runs the same polls under BenchmarkDotNet, for timings.
+
+The worker also skips the lease renewal while the claim is young, and `OrmOutboxStore` keeps what it builds to enlist in a caller's transaction: enlisting adds 0 B to the insert, where it added 40 B for the wrapper of the transaction and another 40 B for a connection other than the store's own. `InMemoryOutboxStore` claims from an index of pending entries, so an idle claim allocates 0 B and does not grow with the history of finished messages.
 
 ## Head-to-head vs hand-rolled SQLite outbox
 
@@ -110,7 +116,7 @@ The value of the abstraction is the `[OutboxMessage]` attribute + the typed writ
 
 The [benchmarks/ZeroAlloc.Outbox.Benchmarks](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/tree/main/benchmarks/ZeroAlloc.Outbox.Benchmarks) project also contains `WriteAsyncBenchmark` — a measurement of the generator-emitted `OrderPlacedOutboxWriter.WriteAsync` dispatch cost in isolation from the store.
 
-The setup uses a fake `IOutboxStore` that records into an in-memory counter and a fake serializer that returns a pre-allocated 32-byte payload. This isolates the writer's own path from the store and serializer — the claim is that the generator-emitted forwarder allocates `0 B/op`. Whatever allocation the consumer's actual store or serializer introduces is theirs, not the library's.
+The setup uses a fake `IOutboxStore` that records into an in-memory counter and a fake serializer that returns a pre-allocated 32-byte payload. This isolates the writer's own path from the store and serializer — the claim is that the generator-emitted forwarder allocates `0 B/op`, which `WriterAllocationTests` asserts. Whatever allocation the consumer's actual store or serializer introduces is theirs, not the library's.
 
 ```bash
 dotnet run --project benchmarks/ZeroAlloc.Outbox.Benchmarks -c Release -- --filter "*" --launchCount 3
