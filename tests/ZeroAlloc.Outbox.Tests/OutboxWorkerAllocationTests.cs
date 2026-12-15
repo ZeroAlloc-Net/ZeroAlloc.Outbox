@@ -73,7 +73,7 @@ public sealed class OutboxWorkerAllocationTests
     }
 
     [OptimizedBuildFact]
-    public void DispatchLoop_WithPendingStore_PerMessageAllocation()
+    public void DispatchLoop_WithPendingStore_AllocatesNothingPerMessage()
     {
         var oneStore = new SyncStore(1, pending: true);
         var manyStore = new SyncStore(33, pending: true);
@@ -87,14 +87,11 @@ public sealed class OutboxWorkerAllocationTests
         var oneBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(one));
         var manyBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(many));
 
-        // 32 more messages. Each message awaits a renew, a dispatch and a mark, none of which has
-        // completed when it is awaited, so this is the cost of the worker's own async state: the
-        // state-machine boxes of ProcessEntryAsync and RecordOutcomeAsync.
-        (manyBytes - oneBytes).Should().Be(32 * ExpectedBytesPerPendingMessage);
+        // 32 more messages. Each awaits a renew, a dispatch and a mark that have not completed when
+        // awaited. The pooled state machines of ProcessEntryAsync and RecordOutcomeAsync are reused,
+        // so a message costs nothing (736 B per message before they were pooled).
+        (manyBytes - oneBytes).Should().Be(0);
     }
-
-    /// <summary>What one message costs the worker when its store and dispatcher suspend on every await.</summary>
-    private const int ExpectedBytesPerPendingMessage = 736;
 
     private static ServiceProvider BuildProvider(IOutboxStore store, Action<IServiceCollection> configure)
     {

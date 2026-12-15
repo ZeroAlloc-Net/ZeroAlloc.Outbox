@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -312,7 +313,10 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task ProcessEntryAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    // Pooled: the worker awaits each of these exactly once and nothing else touches them, so the
+    // state-machine box is reused rather than allocated per message.
+    private async ValueTask ProcessEntryAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         IOutboxTypeDispatcher[] dispatchers,
@@ -387,7 +391,8 @@ public sealed class OutboxWorkerService : BackgroundService
     /// The dashboard event that follows is published on <paramref name="stoppingToken"/>, not
     /// on that budget.
     /// </remarks>
-    private async Task RecordOutcomeAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RecordOutcomeAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -495,6 +500,7 @@ public sealed class OutboxWorkerService : BackgroundService
     /// By the time an event is published the batch cursor is past the entry, so a stop that
     /// propagates from here releases nothing that was dispatched.
     /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SafePublishAsync(
         IOutboxDashboardEventPublisher publisher,
         OutboxDashboardEvent evt,
@@ -511,7 +517,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task DeadLetterMissingDispatcherAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask DeadLetterMissingDispatcherAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -540,7 +547,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task HandleDispatchFailureAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask HandleDispatchFailureAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
