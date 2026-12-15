@@ -109,65 +109,83 @@ public sealed class EfCoreOutboxStore<TContext> : IOutboxStore, IOutboxDashboard
         DateTimeOffset? until = now + lease.Duration;
         var hostId = lease.HostId;
 
-        var candidateIds = new List<OutboxMessageId>();
-        List<OutboxMessageEntity> rows;
+        // Null when nothing was due, which is the idle poll: it allocates no list of its own.
+        var candidateIds = await LeaseCandidatesAsync(batchSize, now, until, hostId, ct).ConfigureAwait(false);
+        if (candidateIds is null)
+            return Array.Empty<OutboxEntry>();
+
         try
         {
-            await LeaseCandidatesAsync(batchSize, now, until, hostId, candidateIds, ct).ConfigureAwait(false);
-            if (candidateIds.Count == 0)
-                return Array.Empty<OutboxEntry>();
-
-            rows = await _db.Set<OutboxMessageEntity>()
+            // Projected straight into the entries the worker takes, so no entity is built and
+            // then copied into a second object and a second list.
+            return await _db.Set<OutboxMessageEntity>()
                 .AsNoTracking()
                 .Where(e => candidateIds.Contains(e.Id) && e.LockedBy == hostId && e.LockedUntil == until)
                 .OrderBy(e => e.CreatedAt)
+                .Select(e => new OutboxEntry
+                {
+                    Id = e.Id,
+                    TypeName = e.TypeName,
+                    RawPayload = e.Payload,
+                    RetryCount = e.RetryCount,
+                    CreatedAt = e.CreatedAt,
+                })
                 .ToListAsync(ct)
                 .ConfigureAwait(false);
         }
-        catch (Exception) when (candidateIds.Count > 0)
+        catch (Exception)
         {
             await ReleaseInterruptedClaimAsync(candidateIds, hostId, until).ConfigureAwait(false);
             throw;
         }
-
-        var result = new List<OutboxEntry>(rows.Count);
-        foreach (ref readonly var row in CollectionsMarshal.AsSpan(rows))
-        {
-            result.Add(new OutboxEntry
-            {
-                Id = row.Id,
-                TypeName = row.TypeName,
-                RawPayload = row.Payload,
-                RetryCount = row.RetryCount,
-                CreatedAt = row.CreatedAt,
-            });
-        }
-        return result;
     }
 
     /// <summary>
     /// Selects and leases candidates until <paramref name="batchSize"/> rows are leased, no more
-    /// are due, or <see cref="MaxClaimAttempts"/> attempts are spent. Adds every candidate
-    /// selected, leased by this call or not, to <paramref name="selected"/> as it goes, so an
-    /// interrupted claim still knows which rows it may have leased.
+    /// are due, or <see cref="MaxClaimAttempts"/> attempts are spent. Returns every candidate
+    /// selected, leased by this call or not, or null when none was due. When an attempt is
+    /// interrupted it releases what it may have leased before it rethrows, since the caller
+    /// never receives the ids.
     /// </summary>
-    private async Task LeaseCandidatesAsync(
-        int batchSize, DateTimeOffset now, DateTimeOffset? until, string hostId,
-        List<OutboxMessageId> selected, CancellationToken ct)
+    private async Task<List<OutboxMessageId>?> LeaseCandidatesAsync(
+        int batchSize, DateTimeOffset now, DateTimeOffset? until, string hostId, CancellationToken ct)
     {
-        var leased = 0;
-
-        for (var attempt = 0; attempt < MaxClaimAttempts && leased < batchSize; attempt++)
+        List<OutboxMessageId>? selected = null;
+        try
         {
-            var before = selected.Count;
-            var changed = await LeaseAttemptAsync(batchSize - leased, now, until, hostId, selected, ct)
-                .ConfigureAwait(false);
-            leased += changed;
+            var leased = 0;
 
-            // Every candidate leased, or none selected: the batch is full, or no more are due.
-            if (changed == selected.Count - before)
-                break;
+            for (var attempt = 0; attempt < MaxClaimAttempts && leased < batchSize; attempt++)
+            {
+                var due = await SelectDueIdsAsync(batchSize - leased, now, ct).ConfigureAwait(false);
+                if (due.Count == 0)
+                    break;
+
+                // The ids are kept before the update runs. An update can commit on the server
+                // and still throw on the client, and only a row known here can be released.
+                // Listing a row this claim did not lease is harmless: the release matches only
+                // rows carrying this claim's host and exact expiry. The first list becomes the
+                // result as it is.
+                if (selected is null)
+                    selected = due;
+                else
+                    selected.AddRange(due);
+
+                var changed = await LeaseIdsAsync(due, now, until, hostId, ct).ConfigureAwait(false);
+                leased += changed;
+
+                // Every candidate leased: the batch is full, or no more are due.
+                if (changed == due.Count)
+                    break;
+            }
         }
+        catch (Exception) when (selected is { Count: > 0 })
+        {
+            await ReleaseInterruptedClaimAsync(selected, hostId, until).ConfigureAwait(false);
+            throw;
+        }
+
+        return selected;
     }
 
     /// <summary>How long an interrupted claim may spend handing back the rows it leased.</summary>
@@ -205,43 +223,30 @@ public sealed class EfCoreOutboxStore<TContext> : IOutboxStore, IOutboxDashboard
     }
 
     /// <summary>
-    /// One claim attempt: select up to <paramref name="take"/> of the oldest due, unleased ids,
-    /// then lease them with a conditional update that repeats the unleased predicate. Returns how
-    /// many of them this attempt leased.
+    /// Selects up to <paramref name="take"/> of the oldest due, unleased ids.
     /// </summary>
-    /// <remarks>
-    /// The ids go into <paramref name="selected"/> before the update runs. An update can commit
-    /// on the server and still throw on the client, and the caller can only release rows it knows
-    /// about. Listing a row this claim did not lease is harmless: the release matches only rows
-    /// carrying this claim's host and exact expiry.
-    /// </remarks>
-    private async Task<int> LeaseAttemptAsync(
-        int take, DateTimeOffset now, DateTimeOffset? until, string hostId,
-        List<OutboxMessageId> selected, CancellationToken ct)
-    {
-        var set = _db.Set<OutboxMessageEntity>();
-        var candidateIds = await set
+    private Task<List<OutboxMessageId>> SelectDueIdsAsync(int take, DateTimeOffset now, CancellationToken ct)
+        => _db.Set<OutboxMessageEntity>()
             .AsNoTracking()
             .Where(e => e.Status == OutboxMessageStatus.Pending && e.NextRetryAt <= now
                 && (e.LockedUntil == null || e.LockedUntil < now))
             .OrderBy(e => e.CreatedAt)
             .Take(take)
             .Select(e => e.Id)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
+            .ToListAsync(ct);
 
-        if (candidateIds.Count == 0)
-            return 0;
-
-        selected.AddRange(candidateIds);
-        return await set
-            .Where(e => candidateIds.Contains(e.Id) && e.Status == OutboxMessageStatus.Pending
+    /// <summary>
+    /// Leases <paramref name="ids"/> with a conditional update that repeats the unleased
+    /// predicate. Returns how many of them this attempt leased.
+    /// </summary>
+    private Task<int> LeaseIdsAsync(
+        List<OutboxMessageId> ids, DateTimeOffset now, DateTimeOffset? until, string hostId, CancellationToken ct)
+        => _db.Set<OutboxMessageEntity>()
+            .Where(e => ids.Contains(e.Id) && e.Status == OutboxMessageStatus.Pending
                 && (e.LockedUntil == null || e.LockedUntil < now))
             .ExecuteUpdateAsync(
                 s => s.SetProperty(e => e.LockedBy, hostId).SetProperty(e => e.LockedUntil, until),
-                ct)
-            .ConfigureAwait(false);
-    }
+                ct);
 
     /// <summary>
     /// Extends this host's unexpired lease on a pending message, in one conditional
