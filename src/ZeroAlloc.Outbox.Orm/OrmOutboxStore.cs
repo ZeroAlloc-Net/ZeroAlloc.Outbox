@@ -41,6 +41,16 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
     private readonly IOutboxStatements _repo;
 
     /// <summary>
+    /// What the last enqueue that enlisted in a caller's transaction built: the ORM wrapper of the
+    /// <see cref="DbTransaction"/>, and the repository over the last foreign connection. A unit of
+    /// work usually enqueues several messages in one transaction, so the next call reuses them
+    /// instead of building the adapters again. One field, one immutable object swapped as a
+    /// whole, so a call that races another sees one consistent entry and the store grows by a
+    /// single reference.
+    /// </summary>
+    private Enlistment? _enlistment;
+
+    /// <summary>
     /// Creates a store over the application's connection.
     /// </summary>
     /// <param name="connection">The connection the outbox table lives on.</param>
@@ -142,11 +152,7 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
 
         // Wrap the caller's ADO.NET pair in the ORM's adapter so the insert takes one path. When
         // the transaction is on the connection this store already wraps, that wrapper is reused.
-        var asyncConnection = _connection is AdapterDbConnection own
-            && ReferenceEquals((DbConnection)own, callerConnection)
-                ? own
-                : (AdapterDbConnection)callerConnection.AsAsync();
-        var asyncTransaction = new AdapterDbTransaction(transaction, asyncConnection);
+        var asyncTransaction = WrapTransaction(transaction, callerConnection);
         await EnqueueInTransactionAsync(typeName, payload, asyncTransaction, ct).ConfigureAwait(false);
     }
 
@@ -191,12 +197,57 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
         // connection, the usual case, reuses the store's repository.
         var repo = ReferenceEquals(transaction.Connection, _connection)
             ? _repo
-            : _repo.OnConnection(transaction.Connection);
+            : RepositoryOn(transaction.Connection);
 
         await repo.InsertInTransactionAsync(
             OutboxMessageId.New().Value, typeName, AsArray(payload),
             (int)OrmOutboxMessageStatus.Pending, now, now, transaction, ct)
             .ConfigureAwait(false);
+    }
+
+    private AdapterDbTransaction WrapTransaction(DbTransaction transaction, DbConnection callerConnection)
+    {
+        var last = Volatile.Read(ref _enlistment);
+        if (last is not null
+            && ReferenceEquals(last.Transaction, transaction)
+            && ReferenceEquals(last.Connection, callerConnection))
+        {
+            return last.Wrapper!;
+        }
+
+        var asyncConnection = _connection is AdapterDbConnection own
+            && ReferenceEquals((DbConnection)own, callerConnection)
+                ? own
+                : (AdapterDbConnection)callerConnection.AsAsync();
+        var wrapper = new AdapterDbTransaction(transaction, asyncConnection);
+        Volatile.Write(ref _enlistment, new Enlistment(transaction, callerConnection, wrapper)
+        {
+            ForeignConnection = last?.ForeignConnection,
+            ForeignRepository = last?.ForeignRepository,
+        });
+        return wrapper;
+    }
+
+    private IOutboxStatements RepositoryOn(IAsyncDbConnection connection)
+    {
+        var last = Volatile.Read(ref _enlistment);
+        if (last?.ForeignRepository is not null && ReferenceEquals(last.ForeignConnection, connection))
+            return last.ForeignRepository;
+
+        var repository = _repo.OnConnection(connection);
+        Volatile.Write(ref _enlistment, new Enlistment(last?.Transaction, last?.Connection, last?.Wrapper)
+        {
+            ForeignConnection = connection,
+            ForeignRepository = repository,
+        });
+        return repository;
+    }
+
+    private sealed record Enlistment(DbTransaction? Transaction, DbConnection? Connection, AdapterDbTransaction? Wrapper)
+    {
+        public IAsyncDbConnection? ForeignConnection { get; init; }
+
+        public IOutboxStatements? ForeignRepository { get; init; }
     }
 
     // EnqueueDeferredAsync is deliberately not overridden. The EF Core adapter

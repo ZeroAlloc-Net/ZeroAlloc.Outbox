@@ -105,10 +105,10 @@ public sealed class OrmOutboxStoreAllocationTests
     // The store is scoped, so a worker poll and every request scope builds one. A store holds no
     // SQL: the generated repository builds it on its first statement call and the ORM keeps it per
     // table and quote flag. What construction costs is the store and its repository.
-    private const long StoreBytes = 72; // the store, 32 bytes, and its repository, 40
+    private const long StoreBytes = 80; // the store, 40 bytes, and its repository, 40
 
     // The measured store must escape. Left unused, the Release JIT can stack-allocate it and the
-    // gate reads 40 bytes instead of 72.
+    // gate reads 40 bytes instead of 80.
     private static OrmOutboxStore? s_sink;
 
     [Theory]
@@ -151,6 +151,65 @@ public sealed class OrmOutboxStoreAllocationTests
 
         (withScope - scopeOnly).Should().BeLessThan(300, "the store and its repository, with no SQL strings");
     }
+
+    // What it costs to enlist an enqueue in a transaction the caller began. Each figure is the
+    // difference to the same insert over the ORM's own transaction, so the SQLite and ORM cost of
+    // the insert itself, which an upgrade moves, cancels out.
+    [Fact]
+    public async Task Enqueue_With_A_DbTransaction_Adds_Nothing_To_The_Insert_On_The_Stores_Connection()
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+        var dbTransaction = await ((DbConnection)connection).BeginTransactionAsync();
+        await using var _ = dbTransaction.ConfigureAwait(false);
+        var asyncTransaction = new AdapterDbTransaction(dbTransaction, connection);
+
+        var wrapped = Least(() => MeasureEnqueue(() => store.EnqueueAsync("Test.Cmd", s_small, dbTransaction, default)));
+        var direct = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, asyncTransaction, default)));
+
+        // It was 32 B, the AdapterDbTransaction built for every call.
+        (wrapped - direct).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Enqueue_On_A_Foreign_Connection_Adds_Nothing_To_The_Insert_On_The_Stores_Connection()
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var own = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(own);
+        var foreignRaw = await fx.OpenRawAsync();
+        await using var __ = foreignRaw.ConfigureAwait(false);
+        var foreign = (AdapterDbConnection)foreignRaw.AsAsync();
+
+        // The shared-cache database admits one writing transaction at a time, so the store's own
+        // is measured and committed before the foreign one begins.
+        long onOwn;
+        var ownTransaction = await ((IAsyncDbConnection)own).BeginTransactionAsync();
+        await using (ownTransaction.ConfigureAwait(false))
+        {
+            onOwn = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, ownTransaction, default)));
+            await ownTransaction.CommitAsync();
+        }
+
+        var dbTransaction = await foreignRaw.BeginTransactionAsync();
+        await using var _ = dbTransaction.ConfigureAwait(false);
+        var foreignTransaction = new AdapterDbTransaction(dbTransaction, foreign);
+        var preWrapped = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, foreignTransaction, default)));
+        var fromDbTransaction = Least(() => MeasureEnqueue(() => store.EnqueueAsync("Test.Cmd", s_small, dbTransaction, default)));
+
+        // It was a repository per call, 40 B, for the foreign connection, and on top of that the
+        // adapters built from the DbTransaction, 120 B.
+        (preWrapped - onOwn).Should().Be(0, "the repository over a foreign connection is kept");
+        (fromDbTransaction - preWrapped).Should().Be(0, "the adapters over a DbTransaction are kept");
+    }
+
+    private static readonly byte[] s_small = [1, 2, 3];
+
+    private static long MeasureEnqueue(Func<ValueTask> enqueue)
+        => AllocationGate.MeasureBytesPerCall(200, () => Run(enqueue));
 
     // A lease that is over as soon as it is taken, so every claim finds the same rows again.
     private static readonly OutboxLease s_instantLease = new("alloc-test", TimeSpan.Zero);
