@@ -206,6 +206,49 @@ public sealed class OrmOutboxStoreAllocationTests
         (fromDbTransaction - preWrapped).Should().Be(0, "the adapters over a DbTransaction are kept");
     }
 
+    [Fact]
+    public async Task One_Enqueue_Per_Transaction_Pays_Only_For_The_Wrapper_It_Always_Paid_For()
+    {
+        // The common unit of work: a fresh transaction, one enqueue, a commit. Nothing is reused
+        // between calls, so the cache must not cost such a call anything on top of the wrapper
+        // main always built: its 40 B over the insert on a wrapper built beforehand, which is the
+        // 32 B AdapterDbTransaction and 8 B of the async path. Each reading is the least of many
+        // fresh transactions, which drops tier-up noise; the insert's own cost cancels out.
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+
+        var wrapped = long.MaxValue;
+        var direct = long.MaxValue;
+        for (var i = 0; i < 300; i++)
+        {
+            var tx = await ((DbConnection)connection).BeginTransactionAsync();
+            await using (tx.ConfigureAwait(false))
+            {
+                wrapped = Math.Min(wrapped, BytesOf(() => store.EnqueueAsync("Test.Cmd", s_small, tx, default)));
+                await tx.CommitAsync();
+            }
+
+            var tx2 = await ((DbConnection)connection).BeginTransactionAsync();
+            await using (tx2.ConfigureAwait(false))
+            {
+                var prebuilt = new AdapterDbTransaction(tx2, connection);
+                direct = Math.Min(direct, BytesOf(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, prebuilt, default)));
+                await tx2.CommitAsync();
+            }
+        }
+
+        (wrapped - direct).Should().Be(40, "what origin/main allocated, and no cache entry for a transaction used once");
+    }
+
+    private static long BytesOf(Func<ValueTask> enqueue)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Run(enqueue);
+        return GC.GetAllocatedBytesForCurrentThread() - before;
+    }
+
     private static readonly byte[] s_small = [1, 2, 3];
 
     private static long MeasureEnqueue(Func<ValueTask> enqueue)

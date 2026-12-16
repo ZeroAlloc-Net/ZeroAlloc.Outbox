@@ -41,14 +41,19 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
     private readonly IOutboxStatements _repo;
 
     /// <summary>
-    /// What the last enqueue that enlisted in a caller's transaction built: the ORM wrapper of the
-    /// <see cref="DbTransaction"/>, and the repository over the last foreign connection. A unit of
-    /// work usually enqueues several messages in one transaction, so the next call reuses them
-    /// instead of building the adapters again. One field, one immutable object swapped as a
-    /// whole, so a call that races another sees one consistent entry and the store grows by a
-    /// single reference.
+    /// What an enqueue that enlisted in a caller's transaction keeps for the next one. A unit of
+    /// work usually enqueues several messages in one transaction, so the second reuses the ORM
+    /// wrapper of the transaction and the repository over a foreign connection instead of building
+    /// them again. It holds one of two things, so the store grows by a single reference. After a
+    /// first enqueue it holds the bare <see cref="DbTransaction"/>, or the foreign connection of an
+    /// enqueue on a pre-wrapped transaction, which costs nothing: one
+    /// enqueue per transaction is the common workflow and must not pay for an entry it never
+    /// reuses. After a second enqueue on the same transaction it holds an immutable
+    /// <see cref="Enlistment"/>, swapped as a whole, so a call that races another sees one
+    /// consistent entry. A race on the hint at worst caches early or late, and the identity checks
+    /// keep every hit correct.
     /// </summary>
-    private Enlistment? _enlistment;
+    private object? _enlistment;
 
     /// <summary>
     /// Creates a store over the application's connection.
@@ -208,11 +213,11 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
     private AdapterDbTransaction WrapTransaction(DbTransaction transaction, DbConnection callerConnection)
     {
         var last = Volatile.Read(ref _enlistment);
-        if (last is not null
-            && ReferenceEquals(last.Transaction, transaction)
-            && ReferenceEquals(last.Connection, callerConnection))
+        if (last is Enlistment kept
+            && ReferenceEquals(kept.Transaction, transaction)
+            && ReferenceEquals(kept.Connection, callerConnection))
         {
-            return last.Wrapper!;
+            return kept.Wrapper!;
         }
 
         var asyncConnection = _connection is AdapterDbConnection own
@@ -220,35 +225,43 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
                 ? own
                 : (AdapterDbConnection)callerConnection.AsAsync();
         var wrapper = new AdapterDbTransaction(transaction, asyncConnection);
-        Volatile.Write(ref _enlistment, new Enlistment(transaction, callerConnection, wrapper)
-        {
-            ForeignConnection = last?.ForeignConnection,
-            ForeignRepository = last?.ForeignRepository,
-        });
+
+        // The second enqueue in a row on one transaction is the first sign it is a unit of work
+        // with more to come; the first only leaves the transaction as a hint.
+        Volatile.Write(
+            ref _enlistment,
+            ReferenceEquals(last, transaction)
+                ? new Enlistment(transaction, callerConnection, wrapper, null, null)
+                : transaction);
         return wrapper;
     }
 
     private IOutboxStatements RepositoryOn(IAsyncDbConnection connection)
     {
         var last = Volatile.Read(ref _enlistment);
-        if (last?.ForeignRepository is not null && ReferenceEquals(last.ForeignConnection, connection))
-            return last.ForeignRepository;
+        if (last is Enlistment { ForeignRepository: not null } kept && ReferenceEquals(kept.ForeignConnection, connection))
+            return kept.ForeignRepository;
 
         var repository = _repo.OnConnection(connection);
-        Volatile.Write(ref _enlistment, new Enlistment(last?.Transaction, last?.Connection, last?.Wrapper)
-        {
-            ForeignConnection = connection,
-            ForeignRepository = repository,
-        });
+
+        // A connection seen twice in a row, or beside an entry that exists, keeps its repository;
+        // a first sight leaves the connection as a hint, unless the slot already holds the hint of
+        // the transaction this call is enlisting.
+        if (last is Enlistment entry)
+            Volatile.Write(ref _enlistment, entry with { ForeignConnection = connection, ForeignRepository = repository });
+        else if (ReferenceEquals(last, connection))
+            Volatile.Write(ref _enlistment, new Enlistment(null, null, null, connection, repository));
+        else if (last is null or IAsyncDbConnection)
+            Volatile.Write(ref _enlistment, connection);
         return repository;
     }
 
-    private sealed record Enlistment(DbTransaction? Transaction, DbConnection? Connection, AdapterDbTransaction? Wrapper)
-    {
-        public IAsyncDbConnection? ForeignConnection { get; init; }
-
-        public IOutboxStatements? ForeignRepository { get; init; }
-    }
+    private sealed record Enlistment(
+        DbTransaction? Transaction,
+        DbConnection? Connection,
+        AdapterDbTransaction? Wrapper,
+        IAsyncDbConnection? ForeignConnection,
+        IOutboxStatements? ForeignRepository);
 
     // EnqueueDeferredAsync is deliberately not overridden. The EF Core adapter
     // overrides it to stage the row in the change tracker so the caller's own
