@@ -22,7 +22,7 @@ namespace ZeroAlloc.Outbox.Telemetry;
 ///   <item><description>Adapter forwards to the actual inner <see cref="IOutboxTypeDispatcher.DispatchAsync"/>.</description></item>
 /// </list>
 /// </remarks>
-internal sealed class InstrumentedOutboxDispatcher : IOutboxTypeDispatcher, IOutboxDispatcherTelemetry
+internal sealed class InstrumentedOutboxDispatcher : IOutboxTypeDispatcher, IOutboxDispatcherTelemetry, IDecoratedOutboxTypeDispatcher
 {
     private readonly IOutboxTypeDispatcher _inner;
     private readonly OutboxDispatcherTelemetryInstrumented _proxy;
@@ -33,6 +33,9 @@ internal sealed class InstrumentedOutboxDispatcher : IOutboxTypeDispatcher, IOut
         // The proxy wraps `this` (which exposes IOutboxDispatcherTelemetry by forwarding to _inner).
         _proxy = new OutboxDispatcherTelemetryInstrumented(this);
     }
+
+    // IDecoratedOutboxTypeDispatcher: lets the worker see which dispatcher this decorates.
+    IOutboxTypeDispatcher IDecoratedOutboxTypeDispatcher.Inner => _inner;
 
     // IOutboxTypeDispatcher.TypeName: forward to inner dispatcher.
     public string TypeName => _inner.TypeName;

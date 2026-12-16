@@ -298,7 +298,7 @@ public sealed class OutboxWorkerService : BackgroundService
         foreach (var (typeName, position) in index)
         {
             if (keyed.GetKeyedService(typeof(IOutboxTypeDispatcher), typeName) is IOutboxTypeDispatcher candidate
-                && candidate.GetType() == dispatchers[position].GetType()
+                && UnderlyingType(candidate) == UnderlyingType(dispatchers[position])
                 && string.Equals(candidate.TypeName, typeName, StringComparison.Ordinal))
             {
                 names.Add(typeName);
@@ -306,6 +306,20 @@ public sealed class OutboxWorkerService : BackgroundService
         }
 
         return names;
+    }
+
+    /// <summary>
+    /// The runtime type of the dispatcher under any decorators that say what they wrap. The keyed
+    /// registration stands in for the sequence's winner only when both build the same type, and a
+    /// decorator such as the telemetry one gives every registration the same outer type. A decorator
+    /// that does not implement <see cref="IDecoratedOutboxTypeDispatcher"/> cannot be seen through,
+    /// so a replacement wrapped in one is not told from the generated dispatcher it replaces.
+    /// </summary>
+    internal static Type UnderlyingType(IOutboxTypeDispatcher dispatcher)
+    {
+        while (dispatcher is IDecoratedOutboxTypeDispatcher decorated)
+            dispatcher = decorated.Inner;
+        return dispatcher.GetType();
     }
 
     /// <summary>

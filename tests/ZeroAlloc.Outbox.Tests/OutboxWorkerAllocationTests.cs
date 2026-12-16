@@ -98,6 +98,60 @@ public sealed class OutboxWorkerAllocationTests
         generated.Should().Be(0);
     }
 
+    [Fact]
+    public void Batch_UsesTheReplacementWhenADecoratorGivesBothRegistrationsOneRuntimeType()
+    {
+        // WithTelemetry wraps every registration, plain and keyed, in one decorator type, so the
+        // runtime type of the keyed candidate and of the sequence winner is the same either way.
+        var generated = 0;
+        var replacement = 0;
+        using var provider = BuildProvider(new SyncStore(1), services =>
+        {
+            services.AddTransient<IOutboxTypeDispatcher>(
+                _ => new DecoratingDispatcher(new NamedDispatcher(TypeName, () => generated++)));
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(
+                TypeName, (_, _) => new DecoratingDispatcher(new NamedDispatcher(TypeName, () => generated++)));
+            services.AddTransient<IOutboxTypeDispatcher>(
+                _ => new DecoratingDispatcher(new ReplacementDispatcher(() => replacement++)));
+        });
+        var worker = CreateWorker(provider);
+
+        RunBatch(worker);
+        RunBatch(worker);
+        RunBatch(worker);
+
+        replacement.Should().Be(3, "every batch uses the application's replacement");
+        generated.Should().Be(0);
+    }
+
+    [Fact]
+    public void Batch_StillBuildsByKeyWhenADecoratorWrapsTheSameDispatcherInBothRegistrations()
+    {
+        var built = 0;
+        using var provider = BuildProvider(new SyncStore(1), services =>
+        {
+            services.AddTransient<IOutboxTypeDispatcher>(_ => Build());
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(TypeName, (_, _) => Build());
+            services.AddTransient<IOutboxTypeDispatcher>(_ => new DecoratingDispatcher(new NamedDispatcher("MyApp.Other", () => { })));
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(
+                "MyApp.Other", (_, _) => new DecoratingDispatcher(new NamedDispatcher("MyApp.Other", () => { })));
+
+            IOutboxTypeDispatcher Build()
+            {
+                built++;
+                return new DecoratingDispatcher(new NamedDispatcher(TypeName, () => { }));
+            }
+        });
+        var worker = CreateWorker(provider);
+
+        RunBatch(worker);
+        var afterFirst = built;
+        RunBatch(worker);
+        RunBatch(worker);
+
+        built.Should().Be(afterFirst + 2, "each later batch builds only the one dispatcher it needs");
+    }
+
     [OptimizedBuildFact]
     public void PollOf50_AllocatesOnlyItsScopeItsDispatcherAndItsProgress()
     {
@@ -263,6 +317,18 @@ public sealed class OutboxWorkerAllocationTests
             onDispatch();
             return ValueTask.CompletedTask;
         }
+    }
+
+    /// <summary>Stands in for a decorator such as the telemetry one: one runtime type over any inner dispatcher.</summary>
+    private sealed class DecoratingDispatcher(IOutboxTypeDispatcher inner)
+        : IOutboxTypeDispatcher, IDecoratedOutboxTypeDispatcher
+    {
+        public IOutboxTypeDispatcher Inner => inner;
+
+        public string TypeName => inner.TypeName;
+
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+            => inner.DispatchAsync(payload, ct);
     }
 
     private sealed class ReplacementDispatcher(Action onDispatch) : IOutboxTypeDispatcher
