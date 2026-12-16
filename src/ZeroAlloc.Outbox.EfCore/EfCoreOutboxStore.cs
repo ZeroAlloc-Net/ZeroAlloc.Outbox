@@ -67,6 +67,18 @@ public sealed class EfCoreOutboxStore<TContext> : IOutboxStore, IOutboxDashboard
     /// </summary>
     private const int MaxClaimAttempts = 3;
 
+    // Built once: a lambda written inline in the query makes the compiler construct its expression
+    // tree again on every claim.
+    private static readonly System.Linq.Expressions.Expression<Func<OutboxMessageEntity, OutboxEntry>> s_toEntry =
+        e => new OutboxEntry
+        {
+            Id = e.Id,
+            TypeName = e.TypeName,
+            RawPayload = e.Payload,
+            RetryCount = e.RetryCount,
+            CreatedAt = e.CreatedAt,
+        };
+
     /// <summary>
     /// Claims up to <paramref name="batchSize"/> due, unleased messages, since EF Core has no
     /// <c>UPDATE … RETURNING</c>: select candidates, lease them, then read back what was leased.
@@ -122,14 +134,7 @@ public sealed class EfCoreOutboxStore<TContext> : IOutboxStore, IOutboxDashboard
                 .AsNoTracking()
                 .Where(e => candidateIds.Contains(e.Id) && e.LockedBy == hostId && e.LockedUntil == until)
                 .OrderBy(e => e.CreatedAt)
-                .Select(e => new OutboxEntry
-                {
-                    Id = e.Id,
-                    TypeName = e.TypeName,
-                    RawPayload = e.Payload,
-                    RetryCount = e.RetryCount,
-                    CreatedAt = e.CreatedAt,
-                })
+                .Select(s_toEntry)
                 .ToListAsync(ct)
                 .ConfigureAwait(false);
         }
