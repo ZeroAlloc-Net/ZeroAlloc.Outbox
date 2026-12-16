@@ -43,6 +43,27 @@ public sealed class InMemoryOutboxStoreAllocationTests
     }
 
     [Fact]
+    public async Task Cancelling_Between_Publication_And_Indexing_Leaves_Nothing_In_The_Pending_Index()
+    {
+        using var store = new InMemoryOutboxStore();
+        Task? cancel = null;
+
+        // The hook runs after the entry is visible to the dashboard and before it is indexed, the
+        // window in which an operator can cancel it. The cancel runs on its own thread and the
+        // hook waits briefly for it: it finishes at once when nothing orders it after the enqueue,
+        // and blocks on the entry lock, until the enqueue is done, when the enqueue holds that lock.
+        await store.EnqueueAsync("T", s_payload, null, default, entry =>
+        {
+            cancel = Task.Run(() => store.CancelAsync(entry.Id, default).AsTask());
+            cancel.Wait(TimeSpan.FromMilliseconds(250));
+        });
+        await cancel!;
+
+        store.AllEntries().Should().BeEmpty();
+        store.PendingCount.Should().Be(0, "a cancelled message must not stay in the pending index");
+    }
+
+    [Fact]
     public async Task Requeued_Message_Is_Claimable_Again_And_A_Cancelled_One_Is_Not()
     {
         using var store = new InMemoryOutboxStore();

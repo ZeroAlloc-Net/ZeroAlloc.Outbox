@@ -40,6 +40,25 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
         ReadOnlyMemory<byte> payload,
         DbTransaction? transaction,
         CancellationToken ct)
+        => EnqueueAsync(typeName, payload, transaction, ct, afterPublish: null);
+
+    /// <summary>The entries in the pending index; a test reads it to see that a cancelled one left.</summary>
+    internal int PendingCount
+    {
+        get
+        {
+            lock (_pendingGate)
+                return _pending.Count;
+        }
+    }
+
+    /// <param name="afterPublish">Test seam: called once the entry is published, still under its lock.</param>
+    internal ValueTask EnqueueAsync(
+        string typeName,
+        ReadOnlyMemory<byte> payload,
+        DbTransaction? transaction,
+        CancellationToken ct,
+        Action<InMemoryOutboxEntry>? afterPublish)
     {
         var entry = new InMemoryOutboxEntry
         {
@@ -51,8 +70,17 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
             NextRetryAt = DateTimeOffset.UtcNow,
             CreatedAt = DateTimeOffset.UtcNow,
         };
-        _entries[entry.Id] = entry;
-        AddPending(entry);
+
+        // Published and indexed under the entry's lock. A cancel that finds the entry in between
+        // waits for the lock, so it sees the index entry and removes it. Without the lock it could
+        // remove the entry from the dictionary first, and the index would then keep a cancelled one.
+        lock (entry)
+        {
+            _entries[entry.Id] = entry;
+            afterPublish?.Invoke(entry);
+            AddPending(entry);
+        }
+
         return ValueTask.CompletedTask;
     }
 
