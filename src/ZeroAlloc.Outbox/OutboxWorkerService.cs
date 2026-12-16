@@ -91,6 +91,12 @@ public sealed class OutboxWorkerService : BackgroundService
     /// </summary>
     private CancellationTokenSource? _bookkeeping;
 
+    /// <summary>
+    /// The clock the lease-age check reads. A test seam: tests that need a batch to outlast part
+    /// of the lease advance it, instead of sleeping.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
+
     public OutboxWorkerService(
         IServiceScopeFactory scopeFactory,
         IOptions<OutboxOptions> options,
@@ -205,7 +211,7 @@ public sealed class OutboxWorkerService : BackgroundService
         var lease = new OutboxLease(_options.HostId, _options.LeaseDuration);
 
         // Taken before the claim, so the lease the store grants never ends before this clock says it does.
-        var claimStarted = Stopwatch.GetTimestamp();
+        var claimStarted = Clock.GetTimestamp();
         var entries = await store.ClaimPendingAsync(_options.BatchSize, lease, ct).ConfigureAwait(false);
         if (entries.Count == 0) return;
 
@@ -422,7 +428,7 @@ public sealed class OutboxWorkerService : BackgroundService
         // missing dispatcher. If the lease expired while earlier entries in the batch were
         // handled, another host may already own this message. While the claim is young the lease
         // still covers the message for most of its duration, so the round trip is skipped.
-        if (progress.LeaseNeedsRenewal(lease.Duration)
+        if (progress.LeaseNeedsRenewal(lease.Duration, Clock)
             && !await store.RenewLeaseAsync(entry.Id, lease, ct).ConfigureAwait(false))
         {
             progress.Next++;
@@ -715,8 +721,8 @@ public sealed class OutboxWorkerService : BackgroundService
         /// own lease leaves a dispatch at least three quarters of <see cref="OutboxLease.Duration"/>,
         /// so the renewal that would restore the rest is not worth a statement per message.
         /// </summary>
-        public bool LeaseNeedsRenewal(TimeSpan duration)
-            => Stopwatch.GetElapsedTime(claimStarted) >= duration / RenewAfterFraction;
+        public bool LeaseNeedsRenewal(TimeSpan duration, TimeProvider clock)
+            => clock.GetElapsedTime(claimStarted) >= duration / RenewAfterFraction;
     }
 
     /// <summary>The lease is renewed per message once 1/this of its duration has run since the claim.</summary>

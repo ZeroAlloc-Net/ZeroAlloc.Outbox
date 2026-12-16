@@ -76,13 +76,13 @@ The head-to-head dispatch tick below claims and marks, but does not renew, so it
 |---|---:|
 | Idle, nothing claimed | 128 B, the poll's DI scope |
 | Claims and dispatches 50 entries | 192 B: the scope, the one dispatcher the batch carries, and the batch's progress cursor |
-| The same, with a store and dispatcher that suspend on every call | 192 B: the per-message state machines are pooled |
+| The same, with a store and dispatcher that suspend on every call | 0 B more per message: a poll of 33 messages allocates exactly what a poll of 1 does, since the per-message state machines are pooled. The test asserts that difference, not an absolute total |
 
 A batch costs the same however many message types are registered, since only the dispatchers of the types it carries are built. The poll before this change allocated 216 B for the same 50 entries with one registered type, and 80 B more for each two further registered types.
 
 The idle poll creates the scope because a scoped store, such as the EF Core one, can only be resolved inside it; it resolves no dispatcher. `DispatchLoopBenchmark` runs the same polls under BenchmarkDotNet, for timings.
 
-The worker also skips the lease renewal while the claim is young, and `OrmOutboxStore` keeps what it builds to enlist in a caller's transaction: enlisting adds 0 B to the insert, where it added 40 B for the wrapper of the transaction and another 40 B for a connection other than the store's own. `InMemoryOutboxStore` claims from an index of pending entries, so an idle claim allocates 0 B and does not grow with the history of finished messages.
+The worker also skips the lease renewal while the claim is young, and `OrmOutboxStore` keeps what it builds to enlist in a caller's transaction: from the third enqueue in one transaction on, enlisting adds 0 B to the insert, where it added 40 B for the wrapper of the transaction and another 40 B for a connection other than the store's own. A transaction that enqueues once pays what it always did, and `OrmOutboxStoreAllocationTests` pins that figure: 40 B over the insert on a wrapper built beforehand, the 32 B wrapper plus 8 B of the async path. The second enqueue in a transaction builds the cache entry, 56 B, and the one on a foreign connection adds a second entry of the same kind for the repository. The EF Core claim reads its rows straight into the entries the worker takes: against SQLite on the VM, a claim of 50 messages allocates about 253 KB where it allocated about 271 KB, and a claim of one message about 72.6 KB where it allocated about 71.2 KB, the projection being built once per process and not per claim. Almost all of it is EF Core's own query pipeline; these are one-off measurements, not gated, since an EF Core upgrade moves them. `InMemoryOutboxStore` claims from an index of pending entries, so an idle claim allocates 0 B and does not grow with the history of finished messages.
 
 ## Head-to-head vs hand-rolled SQLite outbox
 

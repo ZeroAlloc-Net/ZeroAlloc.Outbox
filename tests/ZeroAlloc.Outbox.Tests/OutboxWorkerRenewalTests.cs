@@ -29,14 +29,16 @@ public sealed class OutboxWorkerRenewalTests
     public async Task BatchThatOutlastsAQuarterOfTheLease_RenewsFromThenOn()
     {
         var store = new CountingStore(4);
+        var clock = new ManualClock();
         var dispatched = 0;
 
-        // A 1.2 s lease is renewed from 300 ms after the claim. The first message takes 400 ms.
-        var worker = CreateWorker(store, leaseDuration: TimeSpan.FromMilliseconds(1200), _ =>
+        // A 1 minute lease is renewed from 15 s after the claim. The first message takes 20 s,
+        // on a clock the test moves, so no real time passes and the outcome cannot depend on it.
+        var worker = CreateWorker(store, leaseDuration: TimeSpan.FromMinutes(1), _ =>
         {
             if (dispatched++ == 0)
-                Thread.Sleep(400);
-        });
+                clock.Advance(TimeSpan.FromSeconds(20));
+        }, clock);
 
         await worker.ProcessBatchAsync(CancellationToken.None);
 
@@ -48,13 +50,14 @@ public sealed class OutboxWorkerRenewalTests
     public async Task LostLease_IsStillDetectedOnceTheClaimIsOldEnoughToRenew()
     {
         var store = new CountingStore(3) { RenewResult = false };
+        var clock = new ManualClock();
         var dispatched = 0;
-        var worker = CreateWorker(store, leaseDuration: TimeSpan.FromMilliseconds(1200), _ =>
+        var worker = CreateWorker(store, leaseDuration: TimeSpan.FromMinutes(1), _ =>
         {
             dispatched++;
             if (dispatched == 1)
-                Thread.Sleep(400);
-        });
+                clock.Advance(TimeSpan.FromSeconds(20));
+        }, clock);
 
         await worker.ProcessBatchAsync(CancellationToken.None);
 
@@ -62,17 +65,33 @@ public sealed class OutboxWorkerRenewalTests
         store.Marks.Should().Be(1);
     }
 
-    private static OutboxWorkerService CreateWorker(CountingStore store, TimeSpan leaseDuration, Action<int> onDispatch)
+    private static OutboxWorkerService CreateWorker(
+        CountingStore store, TimeSpan leaseDuration, Action<int> onDispatch, TimeProvider? clock = null)
     {
         store.OnDispatch = onDispatch;
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(store);
         services.AddSingleton<IOutboxTypeDispatcher>(new RecordingDispatcher(store));
         var provider = services.BuildServiceProvider();
-        return new OutboxWorkerService(
+        var worker = new OutboxWorkerService(
             provider.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new OutboxOptions { HostId = "renewal-test", BatchSize = 64, LeaseDuration = leaseDuration }),
             NullLogger<OutboxWorkerService>.Instance);
+        if (clock is not null)
+            worker.Clock = clock;
+        return worker;
+    }
+
+    /// <summary>A clock that stands still until the test advances it.</summary>
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Volatile.Read(ref _ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
     }
 
     private sealed class RecordingDispatcher(CountingStore store) : IOutboxTypeDispatcher
