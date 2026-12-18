@@ -25,7 +25,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <!-- CVE-2025-6965 / GHSA-2m69-gcr7-jv3q: pin the native SQLite binary (3.50.3) pulled
          transitively by Microsoft.Data.Sqlite / EF Core Sqlite (2.1.x is vulnerable). -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.50.3" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
     <!-- Server integration fixtures: the EF Core claim's re-checked conditional update can
          only be proven exclusive against real engines. -->
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />
