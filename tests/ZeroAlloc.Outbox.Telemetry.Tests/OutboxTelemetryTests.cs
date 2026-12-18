@@ -33,6 +33,50 @@ public class OutboxTelemetryTests
     }
 
     [Fact]
+    public async Task WithTelemetry_DecoratesTheKeyedRegistrationAndKeepsItKeyed()
+    {
+        using var listener = new TestActivityListener("ZeroAlloc.Outbox");
+        var fake = new FakeDispatcher();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        var builder = services.AddOutbox();
+        builder.Services.AddTransient<IOutboxTypeDispatcher>(_ => fake);
+        builder.Services.AddKeyedTransient<IOutboxTypeDispatcher>("Fake", (_, _) => fake);
+        builder.WithTelemetry();
+
+        services.Count(d => d.ServiceType == typeof(IOutboxTypeDispatcher) && !d.IsKeyedService).Should().Be(1);
+        var sp = services.BuildServiceProvider();
+        var keyed = sp.GetRequiredKeyedService<IOutboxTypeDispatcher>("Fake");
+
+        await keyed.DispatchAsync(ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+
+        listener.StoppedActivities.Should().ContainSingle();
+    }
+
+    [Fact]
+    public void WithTelemetry_LetsTheWorkerTellTheDispatchersUnderTheDecoratorApart()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        var builder = services.AddOutbox();
+        builder.Services.AddTransient<IOutboxTypeDispatcher>(_ => new FakeDispatcher());
+        builder.Services.AddKeyedTransient<IOutboxTypeDispatcher>("Fake", (_, _) => new FakeDispatcher());
+        builder.Services.AddTransient<IOutboxTypeDispatcher>(_ => new OtherDispatcher());
+        builder.WithTelemetry();
+        var sp = services.BuildServiceProvider();
+
+        var all = sp.GetServices<IOutboxTypeDispatcher>().ToArray();
+        var keyed = sp.GetRequiredKeyedService<IOutboxTypeDispatcher>("Fake");
+
+        // Every registration is wrapped in the same decorator type, so only the seen-through type differs.
+        all[0].GetType().Should().Be(all[1].GetType());
+        OutboxWorkerService.UnderlyingType(all[0]).Should().Be<FakeDispatcher>();
+        OutboxWorkerService.UnderlyingType(keyed).Should().Be<FakeDispatcher>();
+        OutboxWorkerService.UnderlyingType(all[1]).Should().Be<OtherDispatcher>();
+    }
+
+    [Fact]
     public async Task WithTelemetry_InnerThrows_RecordsErrorStatus()
     {
         using var listener = new TestActivityListener("ZeroAlloc.Outbox");
@@ -138,6 +182,12 @@ public class OutboxTelemetryTests
     }
 
     private sealed class FakeDispatcher : IOutboxTypeDispatcher
+    {
+        public string TypeName => "Fake";
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct) => default;
+    }
+
+    private sealed class OtherDispatcher : IOutboxTypeDispatcher
     {
         public string TypeName => "Fake";
         public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct) => default;

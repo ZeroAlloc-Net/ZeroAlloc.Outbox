@@ -2,12 +2,13 @@ namespace ZeroAlloc.Outbox;
 
 /// <summary>
 /// Implemented by the source generator per [OutboxMessage] type and registered with DI.
-/// The background worker resolves all registered implementations to build a dispatch registry.
+/// The background worker resolves the implementations of the types a batch carries. The generator registers
+/// each one plain and keyed by its <see cref="TypeName"/>; a hand-written one needs only the plain registration.
 /// </summary>
 /// <remarks>
 /// <para>
 /// This interface carries no ZeroAlloc.Resilience attributes. <c>OutboxWorkerService</c>
-/// resolves every registered <see cref="IOutboxTypeDispatcher"/> as a collection, and a
+/// resolves registered <see cref="IOutboxTypeDispatcher"/> instances as a collection, and a
 /// generated resilience proxy wraps a single implementation, so a proxy of this interface
 /// could not interpose on the worker (Outbox#20). For in-process retries around dispatch,
 /// wrap your own dispatcher interface with <c>WithResilience</c> from

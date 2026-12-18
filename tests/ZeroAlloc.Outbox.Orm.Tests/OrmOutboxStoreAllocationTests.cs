@@ -105,10 +105,10 @@ public sealed class OrmOutboxStoreAllocationTests
     // The store is scoped, so a worker poll and every request scope builds one. A store holds no
     // SQL: the generated repository builds it on its first statement call and the ORM keeps it per
     // table and quote flag. What construction costs is the store and its repository.
-    private const long StoreBytes = 72; // the store, 32 bytes, and its repository, 40
+    private const long StoreBytes = 80; // the store, 40 bytes, and its repository, 40
 
     // The measured store must escape. Left unused, the Release JIT can stack-allocate it and the
-    // gate reads 40 bytes instead of 72.
+    // gate reads 40 bytes instead of 80.
     private static OrmOutboxStore? s_sink;
 
     [Theory]
@@ -151,6 +151,149 @@ public sealed class OrmOutboxStoreAllocationTests
 
         (withScope - scopeOnly).Should().BeLessThan(300, "the store and its repository, with no SQL strings");
     }
+
+    // What it costs to enlist an enqueue in a transaction the caller began. Each figure is the
+    // difference to the same insert over the ORM's own transaction, so the SQLite and ORM cost of
+    // the insert itself, which an upgrade moves, cancels out.
+    [Fact]
+    public async Task Enqueue_With_A_DbTransaction_Adds_Nothing_To_The_Insert_On_The_Stores_Connection()
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+        var dbTransaction = await ((DbConnection)connection).BeginTransactionAsync();
+        await using var _ = dbTransaction.ConfigureAwait(false);
+        var asyncTransaction = new AdapterDbTransaction(dbTransaction, connection);
+
+        var wrapped = Least(() => MeasureEnqueue(() => store.EnqueueAsync("Test.Cmd", s_small, dbTransaction, default)));
+        var direct = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, asyncTransaction, default)));
+
+        // It was 32 B, the AdapterDbTransaction built for every call.
+        (wrapped - direct).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Enqueue_On_A_Foreign_Connection_Adds_Nothing_To_The_Insert_On_The_Stores_Connection()
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var own = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(own);
+        var foreignRaw = await fx.OpenRawAsync();
+        await using var __ = foreignRaw.ConfigureAwait(false);
+        var foreign = (AdapterDbConnection)foreignRaw.AsAsync();
+
+        // The shared-cache database admits one writing transaction at a time, so the store's own
+        // is measured and committed before the foreign one begins.
+        long onOwn;
+        var ownTransaction = await ((IAsyncDbConnection)own).BeginTransactionAsync();
+        await using (ownTransaction.ConfigureAwait(false))
+        {
+            onOwn = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, ownTransaction, default)));
+            await ownTransaction.CommitAsync();
+        }
+
+        var dbTransaction = await foreignRaw.BeginTransactionAsync();
+        await using var _ = dbTransaction.ConfigureAwait(false);
+        var foreignTransaction = new AdapterDbTransaction(dbTransaction, foreign);
+        var preWrapped = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, foreignTransaction, default)));
+        var fromDbTransaction = Least(() => MeasureEnqueue(() => store.EnqueueAsync("Test.Cmd", s_small, dbTransaction, default)));
+
+        // It was a repository per call, 40 B, for the foreign connection, and on top of that the
+        // adapters built from the DbTransaction, 120 B.
+        (preWrapped - onOwn).Should().Be(0, "the repository over a foreign connection is kept");
+        (fromDbTransaction - preWrapped).Should().Be(0, "the adapters over a DbTransaction are kept");
+    }
+
+    [Fact]
+    public async Task One_Enqueue_Per_Transaction_Pays_Only_For_The_Wrapper_It_Always_Paid_For()
+    {
+        // The common unit of work: a fresh transaction, one enqueue, a commit. Nothing is reused
+        // between calls, so the cache must not cost such a call anything on top of the wrapper
+        // main always built: its 40 B over the insert on a wrapper built beforehand, which is the
+        // 32 B AdapterDbTransaction and 8 B of the async path. Each reading is the least of many
+        // fresh transactions, which drops tier-up noise; the insert's own cost cancels out.
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = (AdapterDbConnection)await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+
+        var wrapped = long.MaxValue;
+        var direct = long.MaxValue;
+        for (var i = 0; i < 300; i++)
+        {
+            var tx = await ((DbConnection)connection).BeginTransactionAsync();
+            await using (tx.ConfigureAwait(false))
+            {
+                wrapped = Math.Min(wrapped, BytesOf(() => store.EnqueueAsync("Test.Cmd", s_small, tx, default)));
+                await tx.CommitAsync();
+            }
+
+            var tx2 = await ((DbConnection)connection).BeginTransactionAsync();
+            await using (tx2.ConfigureAwait(false))
+            {
+                var prebuilt = new AdapterDbTransaction(tx2, connection);
+                direct = Math.Min(direct, BytesOf(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, prebuilt, default)));
+                await tx2.CommitAsync();
+            }
+        }
+
+        (wrapped - direct).Should().Be(40, "what origin/main allocated, and no cache entry for a transaction used once");
+    }
+
+    private static long BytesOf(Func<ValueTask> enqueue)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Run(enqueue);
+        return GC.GetAllocatedBytesForCurrentThread() - before;
+    }
+
+    private static readonly byte[] s_small = [1, 2, 3];
+
+    private static long MeasureEnqueue(Func<ValueTask> enqueue)
+        => AllocationGate.MeasureBytesPerCall(200, () => Run(enqueue));
+
+    // A lease that is over as soon as it is taken, so every claim finds the same rows again.
+    private static readonly OutboxLease s_instantLease = new("alloc-test", TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(0, 0L)]
+    [InlineData(10, 824L)]
+    public async Task ClaimPending_Adds_Nothing_To_The_Repository_But_The_Entries(int rows, long expected)
+    {
+        await using var fx = new SqliteFixture();
+        await fx.MigrateAsync();
+        var connection = await fx.ConnectAsync();
+        var store = new OrmOutboxStore(connection);
+        var repo = OutboxStatements.Create(OutboxOrmDialect.Sqlite, connection, OrmOutboxOptions.DefaultTableName, false);
+        for (var i = 0; i < rows; i++)
+            await store.EnqueueAsync("Test.Cmd", new byte[] { 1, 2, 3 }, transaction: null, CancellationToken.None);
+
+        // The repository's own reading of the rows is the ORM's cost. What the store adds is the
+        // entries it hands the worker.
+        // Each is measured in three rounds and keeps its least reading: the gate can return a reading
+        // that still holds a few bytes of tier-up work from another thread.
+        var repoBytes = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var claim = repo.ClaimPendingAsync(0, now, now, "alloc-test", 64, CancellationToken.None);
+            if (!claim.IsCompletedSuccessfully || claim.Result.Count != rows)
+                throw new InvalidOperationException("SQLite should complete the claim synchronously and find every row.");
+        }));
+        var storeBytes = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
+        {
+            var claim = store.ClaimPendingAsync(64, s_instantLease, CancellationToken.None);
+            if (!claim.IsCompletedSuccessfully || claim.Result.Count != rows)
+                throw new InvalidOperationException("SQLite should complete the claim synchronously and find every row.");
+        }));
+
+        // The entries: one array of 10 references, 104 B, plus one 72 B object per row. It was 896 B
+        // for 10 rows and 32 B for none while the store built a List and copied into it.
+        (storeBytes - repoBytes).Should().Be(expected);
+    }
+
+    private static long Least(Func<long> measure) => Math.Min(measure(), Math.Min(measure(), measure()));
 
     private static long Measure(Func<ValueTask> enqueue) =>
         AllocationGate.MeasureBytesPerCall(10, () => Run(enqueue));

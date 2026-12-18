@@ -41,6 +41,21 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
     private readonly IOutboxStatements _repo;
 
     /// <summary>
+    /// What an enqueue that enlisted in a caller's transaction keeps for the next one. A unit of
+    /// work usually enqueues several messages in one transaction, so the second reuses the ORM
+    /// wrapper of the transaction and the repository over a foreign connection instead of building
+    /// them again. It holds one of two things, so the store grows by a single reference. After a
+    /// first enqueue it holds the bare <see cref="DbTransaction"/>, or the foreign connection of an
+    /// enqueue on a pre-wrapped transaction, which costs nothing: one
+    /// enqueue per transaction is the common workflow and must not pay for an entry it never
+    /// reuses. After a second enqueue on the same transaction it holds an immutable
+    /// <see cref="Enlistment"/>, swapped as a whole, so a call that races another sees one
+    /// consistent entry. A race on the hint at worst caches early or late, and the identity checks
+    /// keep every hit correct.
+    /// </summary>
+    private object? _enlistment;
+
+    /// <summary>
     /// Creates a store over the application's connection.
     /// </summary>
     /// <param name="connection">The connection the outbox table lives on.</param>
@@ -142,11 +157,7 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
 
         // Wrap the caller's ADO.NET pair in the ORM's adapter so the insert takes one path. When
         // the transaction is on the connection this store already wraps, that wrapper is reused.
-        var asyncConnection = _connection is AdapterDbConnection own
-            && ReferenceEquals((DbConnection)own, callerConnection)
-                ? own
-                : (AdapterDbConnection)callerConnection.AsAsync();
-        var asyncTransaction = new AdapterDbTransaction(transaction, asyncConnection);
+        var asyncTransaction = WrapTransaction(transaction, callerConnection);
         await EnqueueInTransactionAsync(typeName, payload, asyncTransaction, ct).ConfigureAwait(false);
     }
 
@@ -191,13 +202,66 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
         // connection, the usual case, reuses the store's repository.
         var repo = ReferenceEquals(transaction.Connection, _connection)
             ? _repo
-            : _repo.OnConnection(transaction.Connection);
+            : RepositoryOn(transaction.Connection);
 
         await repo.InsertInTransactionAsync(
             OutboxMessageId.New().Value, typeName, AsArray(payload),
             (int)OrmOutboxMessageStatus.Pending, now, now, transaction, ct)
             .ConfigureAwait(false);
     }
+
+    private AdapterDbTransaction WrapTransaction(DbTransaction transaction, DbConnection callerConnection)
+    {
+        var last = Volatile.Read(ref _enlistment);
+        if (last is Enlistment kept
+            && ReferenceEquals(kept.Transaction, transaction)
+            && ReferenceEquals(kept.Connection, callerConnection))
+        {
+            return kept.Wrapper!;
+        }
+
+        var asyncConnection = _connection is AdapterDbConnection own
+            && ReferenceEquals((DbConnection)own, callerConnection)
+                ? own
+                : (AdapterDbConnection)callerConnection.AsAsync();
+        var wrapper = new AdapterDbTransaction(transaction, asyncConnection);
+
+        // The second enqueue in a row on one transaction is the first sign it is a unit of work
+        // with more to come; the first only leaves the transaction as a hint.
+        Volatile.Write(
+            ref _enlistment,
+            ReferenceEquals(last, transaction)
+                ? new Enlistment(transaction, callerConnection, wrapper, null, null)
+                : transaction);
+        return wrapper;
+    }
+
+    private IOutboxStatements RepositoryOn(IAsyncDbConnection connection)
+    {
+        var last = Volatile.Read(ref _enlistment);
+        if (last is Enlistment { ForeignRepository: not null } kept && ReferenceEquals(kept.ForeignConnection, connection))
+            return kept.ForeignRepository;
+
+        var repository = _repo.OnConnection(connection);
+
+        // A connection seen twice in a row, or beside an entry that exists, keeps its repository;
+        // a first sight leaves the connection as a hint, unless the slot already holds the hint of
+        // the transaction this call is enlisting.
+        if (last is Enlistment entry)
+            Volatile.Write(ref _enlistment, entry with { ForeignConnection = connection, ForeignRepository = repository });
+        else if (ReferenceEquals(last, connection))
+            Volatile.Write(ref _enlistment, new Enlistment(null, null, null, connection, repository));
+        else if (last is null or IAsyncDbConnection)
+            Volatile.Write(ref _enlistment, connection);
+        return repository;
+    }
+
+    private sealed record Enlistment(
+        DbTransaction? Transaction,
+        DbConnection? Connection,
+        AdapterDbTransaction? Wrapper,
+        IAsyncDbConnection? ForeignConnection,
+        IOutboxStatements? ForeignRepository);
 
     // EnqueueDeferredAsync is deliberately not overridden. The EF Core adapter
     // overrides it to stage the row in the change tracker so the caller's own
@@ -220,21 +284,28 @@ public sealed class OrmOutboxStore : IOutboxStore, IOutboxRequeue
             (int)OrmOutboxMessageStatus.Pending, now, now + lease.Duration, lease.HostId, batchSize, ct)
             .ConfigureAwait(false);
 
-        var result = new List<OutboxEntry>(rows.Count);
-        foreach (var row in rows)
+        // An idle poll is the common case, and the empty array is shared.
+        if (rows.Count == 0)
+            return Array.Empty<OutboxEntry>();
+
+        // One array, filled in place: neither RETURNING nor OUTPUT promises an order, so it is
+        // sorted oldest-first here.
+        var result = new OutboxEntry[rows.Count];
+        for (var i = 0; i < result.Length; i++)
         {
-            result.Add(new OutboxEntry
+            var row = rows[i];
+            result[i] = new OutboxEntry
             {
                 Id = new OutboxMessageId(row.Id),
                 TypeName = row.TypeName,
                 RawPayload = row.Payload,
                 RetryCount = row.RetryCount,
                 CreatedAt = row.CreatedAt,
-            });
+            };
         }
 
-        // Neither RETURNING nor OUTPUT promises an order, so restore oldest-first here.
-        result.Sort(static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
+        if (result.Length > 1)
+            Array.Sort(result, static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
         return result;
     }
 

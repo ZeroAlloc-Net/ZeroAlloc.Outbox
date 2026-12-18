@@ -30,14 +30,21 @@ public static class OutboxTelemetryBuilderExtensions
             if (d.ServiceType != typeof(IOutboxTypeDispatcher)) continue;
 
             var captured = d;
-            services[i] = ServiceDescriptor.Describe(
-                typeof(IOutboxTypeDispatcher),
-                sp =>
-                {
-                    var inner = (IOutboxTypeDispatcher)CreateFromDescriptor(captured, sp);
-                    return new InstrumentedOutboxDispatcher(inner);
-                },
-                captured.Lifetime);
+
+            // The generator also registers each dispatcher keyed by its type name, which the
+            // worker uses to build only the dispatchers a batch needs. Decorate that one too, and
+            // keep its key, or the worker would run it undecorated and untraced.
+            services[i] = captured.IsKeyedService
+                ? ServiceDescriptor.DescribeKeyed(
+                    typeof(IOutboxTypeDispatcher),
+                    captured.ServiceKey,
+                    (sp, key) => new InstrumentedOutboxDispatcher(
+                        (IOutboxTypeDispatcher)CreateKeyedFromDescriptor(captured, sp, key)),
+                    captured.Lifetime)
+                : ServiceDescriptor.Describe(
+                    typeof(IOutboxTypeDispatcher),
+                    sp => new InstrumentedOutboxDispatcher((IOutboxTypeDispatcher)CreateFromDescriptor(captured, sp)),
+                    captured.Lifetime);
         }
         return builder;
     }
@@ -47,6 +54,13 @@ public static class OutboxTelemetryBuilderExtensions
         if (d.ImplementationInstance is not null) return d.ImplementationInstance;
         if (d.ImplementationFactory is not null) return d.ImplementationFactory(sp);
         return ActivatorUtilities.CreateInstance(sp, d.ImplementationType!);
+    }
+
+    private static object CreateKeyedFromDescriptor(ServiceDescriptor d, IServiceProvider sp, object? key)
+    {
+        if (d.KeyedImplementationInstance is not null) return d.KeyedImplementationInstance;
+        if (d.KeyedImplementationFactory is not null) return d.KeyedImplementationFactory(sp, key);
+        return ActivatorUtilities.CreateInstance(sp, d.KeyedImplementationType!);
     }
 
     /// <summary>Marker singleton used to make <see cref="WithTelemetry"/> idempotent.</summary>

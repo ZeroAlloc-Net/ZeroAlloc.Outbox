@@ -67,7 +67,9 @@ public sealed class NamedPipelineWriterTests
         AddOrderPlacedOutbox(services.AddOutbox("workflow", _ => { }));
         AddOrderPlacedOutbox(services.AddOutbox("workflow", _ => { }));
 
-        services.Count(d => d.ServiceType == typeof(IOutboxTypeDispatcher)).Should().Be(1);
+        services.Count(d => d.ServiceType == typeof(IOutboxTypeDispatcher) && !d.IsKeyedService).Should().Be(1);
+        services.Count(d => d.ServiceType == typeof(IOutboxTypeDispatcher) && d.IsKeyedService)
+            .Should().Be(1, "the keyed registration the worker resolves one type by is shared too");
         services.Count(d => d.ServiceType == WriterType).Should().Be(2, "one unkeyed and one keyed writer");
 
         using var sp = services.BuildServiceProvider();
