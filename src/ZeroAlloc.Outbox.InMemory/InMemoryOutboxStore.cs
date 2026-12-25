@@ -25,11 +25,40 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
     // per-entry lock still guards each entry's fields against the Mark* and dashboard methods.
     private readonly Lock _claimGate = new();
 
+    // The entries still pending, so a claim looks at those and not at the Succeeded and DeadLetter
+    // history the dashboard keeps. An entry joins on enqueue and requeue and leaves when it
+    // succeeds, is dead-lettered or is cancelled, always under its own lock. This lock is a leaf:
+    // nothing else is taken while it is held, so an entry lock may be held when it is taken.
+    // A claim copies the set to _candidates under it, then checks each entry under its own lock,
+    // so an entry that moved in between is skipped there.
+    private readonly Lock _pendingGate = new();
+    private readonly HashSet<InMemoryOutboxEntry> _pending = [];
+    private readonly List<InMemoryOutboxEntry> _candidates = [];
+
     public ValueTask EnqueueAsync(
         string typeName,
         ReadOnlyMemory<byte> payload,
         DbTransaction? transaction,
         CancellationToken ct)
+        => EnqueueAsync(typeName, payload, transaction, ct, afterPublish: null);
+
+    /// <summary>The entries in the pending index; a test reads it to see that a cancelled one left.</summary>
+    internal int PendingCount
+    {
+        get
+        {
+            lock (_pendingGate)
+                return _pending.Count;
+        }
+    }
+
+    /// <param name="afterPublish">Test seam: called once the entry is published, still under its lock.</param>
+    internal ValueTask EnqueueAsync(
+        string typeName,
+        ReadOnlyMemory<byte> payload,
+        DbTransaction? transaction,
+        CancellationToken ct,
+        Action<InMemoryOutboxEntry>? afterPublish)
     {
         var entry = new InMemoryOutboxEntry
         {
@@ -41,8 +70,30 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
             NextRetryAt = DateTimeOffset.UtcNow,
             CreatedAt = DateTimeOffset.UtcNow,
         };
-        _entries[entry.Id] = entry;
+
+        // Published and indexed under the entry's lock. A cancel that finds the entry in between
+        // waits for the lock, so it sees the index entry and removes it. Without the lock it could
+        // remove the entry from the dictionary first, and the index would then keep a cancelled one.
+        lock (entry)
+        {
+            _entries[entry.Id] = entry;
+            afterPublish?.Invoke(entry);
+            AddPending(entry);
+        }
+
         return ValueTask.CompletedTask;
+    }
+
+    private void AddPending(InMemoryOutboxEntry entry)
+    {
+        lock (_pendingGate)
+            _pending.Add(entry);
+    }
+
+    private void RemovePending(InMemoryOutboxEntry entry)
+    {
+        lock (_pendingGate)
+            _pending.Remove(entry);
     }
 
     public ValueTask<IReadOnlyList<OutboxEntry>> ClaimPendingAsync(int batchSize, OutboxLease lease, CancellationToken ct)
@@ -51,45 +102,69 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
 
         var now = DateTimeOffset.UtcNow;
         var until = now + lease.Duration;
-        var results = new List<OutboxEntry>();
 
         lock (_claimGate)
         {
-            var candidates = new List<InMemoryOutboxEntry>();
-            foreach (var kv in _entries)
+            // The claim gate guards _candidates, which is emptied again before it is released.
+            lock (_pendingGate)
             {
-                var e = kv.Value;
-                lock (e)
-                {
-                    if (IsClaimable(e, now))
-                        candidates.Add(e);
-                }
+                foreach (var e in _pending)
+                    _candidates.Add(e);
             }
 
-            candidates.Sort(static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
-
-            foreach (ref readonly var e in CollectionsMarshal.AsSpan(candidates))
+            try
             {
-                if (results.Count >= batchSize) break;
-                lock (e)
-                {
-                    // A Mark* or a cancel may have run since the scan; claim only what is still claimable.
-                    if (!IsClaimable(e, now) || !IsLive(e)) continue;
-                    e.LockedBy = lease.HostId;
-                    e.LockedUntil = until;
-                    results.Add(new OutboxEntry
-                    {
-                        Id = e.Id,
-                        TypeName = e.TypeName,
-                        RawPayload = e.Payload,
-                        RetryCount = e.RetryCount,
-                        CreatedAt = e.CreatedAt,
-                    });
-                }
+                return ValueTask.FromResult(ClaimDue(batchSize, lease, now, until));
+            }
+            finally
+            {
+                _candidates.Clear();
+            }
+        }
+    }
+
+    private IReadOnlyList<OutboxEntry> ClaimDue(int batchSize, OutboxLease lease, DateTimeOffset now, DateTimeOffset until)
+    {
+        // An idle poll, the common case, builds nothing.
+        var due = 0;
+        for (var i = 0; i < _candidates.Count; i++)
+        {
+            var e = _candidates[i];
+            lock (e)
+            {
+                if (IsClaimable(e, now))
+                    _candidates[due++] = e;
             }
         }
 
-        return ValueTask.FromResult<IReadOnlyList<OutboxEntry>>(results);
+        if (due == 0)
+            return Array.Empty<OutboxEntry>();
+
+        _candidates.RemoveRange(due, _candidates.Count - due);
+        _candidates.Sort(static (a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
+
+        var results = new List<OutboxEntry>();
+        foreach (ref readonly var e in CollectionsMarshal.AsSpan(_candidates))
+        {
+            if (results.Count >= batchSize) break;
+            lock (e)
+            {
+                // A Mark* or a cancel may have run since the scan; claim only what is still claimable.
+                if (!IsClaimable(e, now) || !IsLive(e)) continue;
+                e.LockedBy = lease.HostId;
+                e.LockedUntil = until;
+                results.Add(new OutboxEntry
+                {
+                    Id = e.Id,
+                    TypeName = e.TypeName,
+                    RawPayload = e.Payload,
+                    RetryCount = e.RetryCount,
+                    CreatedAt = e.CreatedAt,
+                });
+            }
+        }
+
+        return results;
     }
 
     public ValueTask<bool> RenewLeaseAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct)
@@ -183,6 +258,7 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
             entry.Status = InMemoryEntryStatus.Succeeded;
             entry.ProcessedAt = DateTimeOffset.UtcNow;
             ReleaseLease(entry);
+            RemovePending(entry);
         }
 
         BumpThroughput(isDispatched: true);
@@ -222,6 +298,7 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
             entry.Status = InMemoryEntryStatus.DeadLetter;
             entry.DeadLetterError = error;
             ReleaseLease(entry);
+            RemovePending(entry);
         }
 
         BumpThroughput(isDispatched: false);
@@ -301,6 +378,7 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
             entry.RetryCount = 0;
             entry.NextRetryAt = DateTimeOffset.UtcNow;
             entry.DeadLetterError = null;
+            AddPending(entry);
         }
         return ValueTask.CompletedTask;
     }
@@ -318,6 +396,7 @@ public sealed class InMemoryOutboxStore : IOutboxStore, IOutboxDashboardStore, I
                 throw new InvalidOperationException(
                     $"Message {id} cannot be cancelled in state {fsm.Current}.");
             _entries.TryRemove(id, out _);
+            RemovePending(entry);
         }
         return ValueTask.CompletedTask;
     }

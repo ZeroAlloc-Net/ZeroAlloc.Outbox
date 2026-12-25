@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -69,10 +70,32 @@ public sealed class OutboxWorkerService : BackgroundService
     private Dictionary<string, int>? _dispatcherIndex;
 
     /// <summary>
+    /// The type names whose dispatcher the container can build on its own, by key. The generator
+    /// registers each dispatcher a second time keyed by its type name. The first batch that claims
+    /// anything keeps a name here only when that keyed registration builds the same dispatcher the
+    /// sequence holds for it, so a dispatcher the application replaced or decorated, or one
+    /// registered by hand without a key, is still resolved through the sequence.
+    /// </summary>
+    private HashSet<string>? _keyedTypeNames;
+
+    /// <summary>
+    /// The dispatchers of the batch being processed, by type name, with null for a type that has
+    /// none. Filled before the first entry is dispatched and emptied when the batch ends, so no
+    /// dispatcher outlives the scope that built it. The worker runs one batch at a time.
+    /// </summary>
+    private readonly Dictionary<string, IOutboxTypeDispatcher?> _batchDispatchers = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// The budget of the outcome being recorded, reused from one message to the next. The worker
     /// handles one message at a time, so only one budget is ever running.
     /// </summary>
     private CancellationTokenSource? _bookkeeping;
+
+    /// <summary>
+    /// The clock the lease-age check reads. A test seam: tests that need a batch to outlast part
+    /// of the lease advance it, instead of sleeping.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     public OutboxWorkerService(
         IServiceScopeFactory scopeFactory,
@@ -101,9 +124,9 @@ public sealed class OutboxWorkerService : BackgroundService
     /// Builds every <see cref="IOutboxTypeDispatcher"/> once, then starts the poll loop.
     /// </summary>
     /// <remarks>
-    /// Every batch that claims anything resolves all the dispatchers, so one that cannot be
-    /// built would fail every such batch forever. Building them here fails the host start instead,
-    /// with the dispatcher's own exception, such as the one for a missing
+    /// A batch that claims anything builds the dispatchers of the types it carries, and one that
+    /// cannot be built would fail every such batch forever. Building them all here fails the host
+    /// start instead, with the dispatcher's own exception, such as the one for a missing
     /// <see cref="IOutboxSerializer"/>. For the same reason a named pipeline without a store
     /// fails the host start.
     /// </remarks>
@@ -186,10 +209,13 @@ public sealed class OutboxWorkerService : BackgroundService
             : services.GetRequiredKeyedService<IOutboxStore>(_pipeline);
 
         var lease = new OutboxLease(_options.HostId, _options.LeaseDuration);
+
+        // Taken before the claim, so the lease the store grants never ends before this clock says it does.
+        var claimStarted = Clock.GetTimestamp();
         var entries = await store.ClaimPendingAsync(_options.BatchSize, lease, ct).ConfigureAwait(false);
         if (entries.Count == 0) return;
 
-        var progress = new BatchProgress();
+        var progress = new BatchProgress(claimStarted);
         try
         {
             // Resolved inside the try: should a dispatcher fail to build, the batch hands its
@@ -197,12 +223,12 @@ public sealed class OutboxWorkerService : BackgroundService
             var publisher = _pipeline is null
                 ? services.GetService<IOutboxDashboardEventPublisher>()
                 : services.GetKeyedService<IOutboxDashboardEventPublisher>(_pipeline);
-            var dispatchers = ResolveDispatchers(services);
+            ResolveDispatchers(services, entries);
 
             while (progress.Next < entries.Count)
             {
                 ct.ThrowIfCancellationRequested();
-                await ProcessEntryAsync(store, publisher, dispatchers, entries, progress, lease, ct).ConfigureAwait(false);
+                await ProcessEntryAsync(store, publisher, entries, progress, lease, ct).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -214,20 +240,92 @@ public sealed class OutboxWorkerService : BackgroundService
             await ReleaseUnfinishedAsync(store, entries, progress.Next, lease, ex, ct).ConfigureAwait(false);
             throw;
         }
+        finally
+        {
+            _batchDispatchers.Clear();
+        }
     }
 
     /// <summary>
-    /// Resolves the dispatchers of one batch, in its scope, as an array the batch looks up
-    /// through <see cref="_dispatcherIndex"/>.
+    /// Resolves, in the batch's scope, the dispatchers of the type names the batch carries, into
+    /// <see cref="_batchDispatchers"/>.
     /// </summary>
-    private IOutboxTypeDispatcher[] ResolveDispatchers(IServiceProvider services)
+    /// <remarks>
+    /// A type name with a keyed registration costs one dispatcher, however many types are
+    /// registered. Any other name is looked up in the whole sequence, which is resolved at most
+    /// once per batch. The first batch resolves the whole sequence, to learn which names are keyed.
+    /// </remarks>
+    private void ResolveDispatchers(IServiceProvider services, IReadOnlyList<OutboxEntry> entries)
+    {
+        IOutboxTypeDispatcher[]? all = null;
+        if (_keyedTypeNames is null)
+        {
+            all = ResolveAllDispatchers(services);
+            _dispatcherIndex ??= BuildDispatcherIndex(all);
+            _keyedTypeNames = FindKeyedTypeNames(services, all, _dispatcherIndex);
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var typeName = entries[i].TypeName;
+            if (_batchDispatchers.ContainsKey(typeName))
+                continue;
+
+            IOutboxTypeDispatcher? dispatcher;
+            if (all is null && _keyedTypeNames.Contains(typeName))
+            {
+                dispatcher = services.GetRequiredKeyedService<IOutboxTypeDispatcher>(typeName);
+            }
+            else
+            {
+                all ??= ResolveAllDispatchers(services);
+                _ = TryGetDispatcher(all, typeName, out dispatcher);
+            }
+
+            _batchDispatchers[typeName] = dispatcher;
+        }
+    }
+
+    private static IOutboxTypeDispatcher[] ResolveAllDispatchers(IServiceProvider services)
     {
         var resolved = services.GetRequiredService<IEnumerable<IOutboxTypeDispatcher>>();
 
         // The default container resolves a sequence as an array; any other enumerable is copied once.
-        var dispatchers = resolved as IOutboxTypeDispatcher[] ?? resolved.ToArray();
-        _dispatcherIndex ??= BuildDispatcherIndex(dispatchers);
-        return dispatchers;
+        return resolved as IOutboxTypeDispatcher[] ?? resolved.ToArray();
+    }
+
+    private static HashSet<string> FindKeyedTypeNames(
+        IServiceProvider services, IOutboxTypeDispatcher[] dispatchers, Dictionary<string, int> index)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (services is not IKeyedServiceProvider keyed)
+            return names;
+
+        foreach (var (typeName, position) in index)
+        {
+            if (keyed.GetKeyedService(typeof(IOutboxTypeDispatcher), typeName) is IOutboxTypeDispatcher candidate
+                && UnderlyingType(candidate) == UnderlyingType(dispatchers[position])
+                && string.Equals(candidate.TypeName, typeName, StringComparison.Ordinal))
+            {
+                names.Add(typeName);
+            }
+        }
+
+        return names;
+    }
+
+    /// <summary>
+    /// The runtime type of the dispatcher under any decorators that say what they wrap. The keyed
+    /// registration stands in for the sequence's winner only when both build the same type, and a
+    /// decorator such as the telemetry one gives every registration the same outer type. A decorator
+    /// that does not implement <see cref="IDecoratedOutboxTypeDispatcher"/> cannot be seen through,
+    /// so a replacement wrapped in one is not told from the generated dispatcher it replaces.
+    /// </summary>
+    internal static Type UnderlyingType(IOutboxTypeDispatcher dispatcher)
+    {
+        while (dispatcher is IDecoratedOutboxTypeDispatcher decorated)
+            dispatcher = decorated.Inner;
+        return dispatcher.GetType();
     }
 
     /// <summary>
@@ -312,10 +410,12 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task ProcessEntryAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    // Pooled: the worker awaits each of these exactly once and nothing else touches them, so the
+    // state-machine box is reused rather than allocated per message.
+    private async ValueTask ProcessEntryAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
-        IOutboxTypeDispatcher[] dispatchers,
         IReadOnlyList<OutboxEntry> entries,
         BatchProgress progress,
         OutboxLease lease,
@@ -326,8 +426,10 @@ public sealed class OutboxWorkerService : BackgroundService
 
         // Renew before acting on the message at all, including dead-lettering it for a
         // missing dispatcher. If the lease expired while earlier entries in the batch were
-        // handled, another host may already own this message.
-        if (!await store.RenewLeaseAsync(entry.Id, lease, ct).ConfigureAwait(false))
+        // handled, another host may already own this message. While the claim is young the lease
+        // still covers the message for most of its duration, so the round trip is skipped.
+        if (progress.LeaseNeedsRenewal(lease.Duration, Clock)
+            && !await store.RenewLeaseAsync(entry.Id, lease, ct).ConfigureAwait(false))
         {
             progress.Next++;
             _leaseLost.Add(1, MessageTags(entry.TypeName, "renew-failed"));
@@ -338,7 +440,7 @@ public sealed class OutboxWorkerService : BackgroundService
             return;
         }
 
-        if (!TryGetDispatcher(dispatchers, entry.TypeName, out var dispatcher))
+        if (!_batchDispatchers.TryGetValue(entry.TypeName, out var dispatcher) || dispatcher is null)
         {
             await DeadLetterMissingDispatcherAsync(store, publisher, entry, lease, ct).ConfigureAwait(false);
             progress.Next++;
@@ -387,7 +489,8 @@ public sealed class OutboxWorkerService : BackgroundService
     /// The dashboard event that follows is published on <paramref name="stoppingToken"/>, not
     /// on that budget.
     /// </remarks>
-    private async Task RecordOutcomeAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RecordOutcomeAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -495,6 +598,7 @@ public sealed class OutboxWorkerService : BackgroundService
     /// By the time an event is published the batch cursor is past the entry, so a stop that
     /// propagates from here releases nothing that was dispatched.
     /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SafePublishAsync(
         IOutboxDashboardEventPublisher publisher,
         OutboxDashboardEvent evt,
@@ -511,7 +615,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task DeadLetterMissingDispatcherAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask DeadLetterMissingDispatcherAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -540,7 +645,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task HandleDispatchFailureAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask HandleDispatchFailureAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -606,8 +712,19 @@ public sealed class OutboxWorkerService : BackgroundService
     /// entry once that entry's dispatch has run, before its outcome is recorded, so a batch that
     /// ends early never releases a message that was already dispatched.
     /// </summary>
-    private sealed class BatchProgress
+    private sealed class BatchProgress(long claimStarted)
     {
         public int Next;
+
+        /// <summary>
+        /// True once a quarter of the lease has run since the claim began. Until then the claim's
+        /// own lease leaves a dispatch at least three quarters of <see cref="OutboxLease.Duration"/>,
+        /// so the renewal that would restore the rest is not worth a statement per message.
+        /// </summary>
+        public bool LeaseNeedsRenewal(TimeSpan duration, TimeProvider clock)
+            => clock.GetElapsedTime(claimStarted) >= duration / RenewAfterFraction;
     }
+
+    /// <summary>The lease is renewed per message once 1/this of its duration has run since the claim.</summary>
+    private const int RenewAfterFraction = 4;
 }

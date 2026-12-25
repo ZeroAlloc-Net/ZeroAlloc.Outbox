@@ -34,6 +34,9 @@
     <!-- Lets the tests and benchmarks drive one worker batch directly, to measure what it allocates. -->
     <InternalsVisibleTo Include="ZeroAlloc.Outbox.Tests" />
     <InternalsVisibleTo Include="ZeroAlloc.Outbox.Benchmarks" />
+    <!-- The decorator seam, IDecoratedOutboxTypeDispatcher, which the telemetry decorator implements. -->
+    <InternalsVisibleTo Include="ZeroAlloc.Outbox.Telemetry" />
+    <InternalsVisibleTo Include="ZeroAlloc.Outbox.Telemetry.Tests" />
   </ItemGroup>
 
   <ItemGroup>
