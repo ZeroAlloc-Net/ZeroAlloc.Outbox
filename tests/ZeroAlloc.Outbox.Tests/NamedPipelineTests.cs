@@ -17,11 +17,13 @@ namespace ZeroAlloc.Outbox.Tests;
 /// worker of its own that polls the store keyed by its name with the options of that name, next
 /// to the unchanged default pipeline.
 /// </summary>
+/// <remarks>
+/// The tests run the registered workers' polls themselves. Started workers poll in the background,
+/// so a test has to wait for them on a clock, which a starved runner overruns.
+/// </remarks>
 public sealed class NamedPipelineTests
 {
     private const int PerPipeline = 5;
-
-    private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(10);
 
     [Fact]
     public async Task Each_Pipeline_Worker_Claims_Only_From_Its_Own_Store_With_Its_Own_Options()
@@ -43,28 +45,16 @@ public sealed class NamedPipelineTests
             })
             .Build();
 
-        await host.StartAsync();
-        try
-        {
-            await Task.WhenAll(
-                defaultStore.FirstClaim.WaitAsync(s_timeout),
-                storeA.FirstClaim.WaitAsync(s_timeout),
-                storeB.FirstClaim.WaitAsync(s_timeout));
-        }
-        finally
-        {
-            await host.StopAsync();
-        }
+        await PollEveryWorkerAsync(host, polls: 1);
 
-        defaultStore.Claims.Should().OnlyContain(c => c.BatchSize == 11 && c.HostId == "host-default");
-        storeA.Claims.Should().OnlyContain(c => c.BatchSize == 3 && c.HostId == "host-a");
-        storeB.Claims.Should().OnlyContain(c => c.BatchSize == 7 && c.HostId == "host-b");
+        defaultStore.Claims.Should().ContainSingle().And.OnlyContain(c => c.BatchSize == 11 && c.HostId == "host-default");
+        storeA.Claims.Should().ContainSingle().And.OnlyContain(c => c.BatchSize == 3 && c.HostId == "host-a");
+        storeB.Claims.Should().ContainSingle().And.OnlyContain(c => c.BatchSize == 7 && c.HostId == "host-b");
 
         static void Configure(OutboxOptions o, int batchSize, string hostId)
         {
             o.BatchSize = batchSize;
             o.HostId = hostId;
-            o.PollingInterval = TimeSpan.FromMilliseconds(20);
         }
     }
 
@@ -73,8 +63,6 @@ public sealed class NamedPipelineTests
     {
         const string typeName = "NamedPipelines.Ping";
         using var dispatched = new DispatchRecorder(typeName);
-        var allDispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
         await using var connection = new SqliteConnection("DataSource=:memory:");
         await connection.OpenAsync();
 
@@ -83,22 +71,14 @@ public sealed class NamedPipelineTests
             {
                 services.AddLogging();
                 services.AddDbContext<DashboardTestDbContext>(o => o.UseSqlite(connection));
-                services.AddOutbox("channel", o =>
-                {
-                    o.BatchSize = 2;
-                    o.PollingInterval = TimeSpan.FromMilliseconds(20);
-                }).WithEfCore<DashboardTestDbContext>();
+                services.AddOutbox("channel", o => o.BatchSize = 2).WithEfCore<DashboardTestDbContext>();
                 services.AddOutbox("workflow", o =>
                 {
                     o.BatchSize = 5;
-                    o.PollingInterval = TimeSpan.FromMilliseconds(30);
                     o.LeaseDuration = TimeSpan.FromMinutes(30);
                 }).WithInMemoryStore();
-                services.AddSingleton<IOutboxTypeDispatcher>(new TestDispatcher(typeName, payload =>
-                {
-                    if (dispatched.Record(payload) == 2 * PerPipeline)
-                        allDispatched.TrySetResult();
-                }));
+                services.AddSingleton<IOutboxTypeDispatcher>(
+                    new TestDispatcher(typeName, payload => dispatched.Record(payload)));
             })
             .Build();
 
@@ -111,15 +91,8 @@ public sealed class NamedPipelineTests
             sent.AddRange(await EnqueueAsync(scope.ServiceProvider, "workflow", typeName, PerPipeline));
         }
 
-        await host.StartAsync();
-        try
-        {
-            await allDispatched.Task.WaitAsync(s_timeout);
-        }
-        finally
-        {
-            await host.StopAsync();
-        }
+        // Three polls drain five messages in batches of two, and show that nothing is dispatched again.
+        await PollEveryWorkerAsync(host, polls: 3);
 
         dispatched.Dispatches.Select(d => d.Payload).Should().BeEquivalentTo(
             sent, "every message is dispatched exactly once");
@@ -130,6 +103,19 @@ public sealed class NamedPipelineTests
             Enumerable.Repeat("channel", PerPipeline).Concat(Enumerable.Repeat("workflow", PerPipeline)),
             "each worker tags its outbox.dispatch_attempts measurements with its pipeline");
         host.Services.GetService<IOutboxStore>().Should().BeNull("no default pipeline was registered");
+    }
+
+    /// <summary>
+    /// Runs <paramref name="polls"/> polls on every outbox worker registered as a hosted service.
+    /// </summary>
+    private static async Task PollEveryWorkerAsync(IHost host, int polls)
+    {
+        var workers = host.Services.GetServices<IHostedService>().OfType<OutboxWorkerService>().ToArray();
+        for (var i = 0; i < polls; i++)
+        {
+            foreach (var worker in workers)
+                await worker.ProcessBatchAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -157,19 +143,14 @@ public sealed class NamedPipelineTests
     {
         const string typeName = "NamedPipelines.Default";
         using var dispatched = new DispatchRecorder(typeName);
-        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
         using var host = new HostBuilder()
             .ConfigureServices(services =>
             {
                 services.AddLogging();
-                services.AddOutbox(o => o.PollingInterval = TimeSpan.FromMilliseconds(20)).WithInMemoryStore();
-                services.AddOutbox("other", o => o.PollingInterval = TimeSpan.FromMilliseconds(20)).WithInMemoryStore();
-                services.AddSingleton<IOutboxTypeDispatcher>(new TestDispatcher(typeName, payload =>
-                {
-                    dispatched.Record(payload);
-                    delivered.TrySetResult();
-                }));
+                services.AddOutbox().WithInMemoryStore();
+                services.AddOutbox("other", _ => { }).WithInMemoryStore();
+                services.AddSingleton<IOutboxTypeDispatcher>(
+                    new TestDispatcher(typeName, payload => dispatched.Record(payload)));
             })
             .Build();
 
@@ -179,15 +160,7 @@ public sealed class NamedPipelineTests
         host.Services.GetRequiredKeyedService<InMemoryOutboxStore>("other").Should().NotBeSameAs(defaultStore);
 
         await defaultStore.EnqueueAsync(typeName, new byte[] { 1 }, null, CancellationToken.None);
-        await host.StartAsync();
-        try
-        {
-            await delivered.Task.WaitAsync(s_timeout);
-        }
-        finally
-        {
-            await host.StopAsync();
-        }
+        await PollEveryWorkerAsync(host, polls: 1);
 
         dispatched.Dispatches.Should().ContainSingle().Which.Pipeline.Should().BeNull(
             "the default pipeline's activity carries no pipeline tag, as before");
@@ -205,7 +178,7 @@ public sealed class NamedPipelineTests
             {
                 services.AddLogging();
                 services.AddOutbox().WithInMemoryStore().WithDashboardEvents();
-                services.AddOutbox("workflow", o => o.PollingInterval = TimeSpan.FromMilliseconds(20))
+                services.AddOutbox("workflow", _ => { })
                     .WithInMemoryStore()
                     .WithDashboardEvents();
                 services.AddSingleton<IOutboxTypeDispatcher>(new TestDispatcher(typeName, _ => { }));
@@ -218,16 +191,10 @@ public sealed class NamedPipelineTests
         await host.Services.GetRequiredKeyedService<IOutboxStore>("workflow")
             .EnqueueAsync(typeName, new byte[] { 1 }, null, CancellationToken.None);
 
-        await host.StartAsync();
-        try
-        {
-            var evt = await workflowEvents.Reader.ReadAsync().AsTask().WaitAsync(s_timeout);
-            evt.Should().BeOfType<MessageDispatchedEvent>();
-        }
-        finally
-        {
-            await host.StopAsync();
-        }
+        await PollEveryWorkerAsync(host, polls: 1);
+
+        workflowEvents.Reader.TryRead(out var evt).Should().BeTrue();
+        evt.Should().BeOfType<MessageDispatchedEvent>();
 
         defaultEvents.Reader.TryRead(out _).Should().BeFalse("the default pipeline's publisher sees nothing of it");
     }
@@ -305,8 +272,6 @@ public sealed class NamedPipelineTests
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
         };
 
-        private int _count;
-
         public DispatchRecorder(string typeName)
         {
             ActivitySource.AddActivityListener(_listener);
@@ -338,14 +303,12 @@ public sealed class NamedPipelineTests
 
         public ConcurrentQueue<(string Payload, string? Pipeline)> Dispatches { get; } = new();
 
-        /// <summary>Records one dispatch and returns how many were recorded so far.</summary>
-        public int Record(ReadOnlyMemory<byte> payload)
+        public void Record(ReadOnlyMemory<byte> payload)
         {
             var activity = Activity.Current;
             activity.Should().NotBeNull();
             activity!.OperationName.Should().Be("outbox.dispatch");
             Dispatches.Enqueue((Encoding.UTF8.GetString(payload.Span), activity.GetTagItem("outbox.pipeline") as string));
-            return Interlocked.Increment(ref _count);
         }
 
         public void Dispose()
@@ -358,16 +321,11 @@ public sealed class NamedPipelineTests
     /// <summary>A store that claims nothing and records every claim a worker makes on it.</summary>
     private sealed class RecordingStore : IOutboxStore
     {
-        private readonly TaskCompletionSource _firstClaim = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
         public ConcurrentQueue<(int BatchSize, string HostId)> Claims { get; } = new();
-
-        public Task FirstClaim => _firstClaim.Task;
 
         public ValueTask<IReadOnlyList<OutboxEntry>> ClaimPendingAsync(int batchSize, OutboxLease lease, CancellationToken ct)
         {
             Claims.Enqueue((batchSize, lease.HostId));
-            _firstClaim.TrySetResult();
             return ValueTask.FromResult<IReadOnlyList<OutboxEntry>>([]);
         }
 
