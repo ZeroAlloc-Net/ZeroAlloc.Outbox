@@ -11,7 +11,7 @@ Source-generated transactional outbox for .NET: mark a message with `[OutboxMess
 
 ## Why ZeroAlloc.Outbox
 
-- **Within 2–9% of a hand-rolled outbox.** Against a correctness-matched SQLite outbox on the same connection, an enqueue is +2% time and a 10-message dispatch tick +9%, with 7% less allocated.
+- **Within 3–5% of a hand-rolled outbox.** Against a correctness-matched SQLite outbox on the same connection, an enqueue is +3% time and a 10-message dispatch tick +5%, with 5% less allocated on the tick.
 - **Allocates only the payload.** An enqueue allocates just the exact-size payload array, 72 B for a small struct message. The worker loop adds nothing per message beyond deserialising it, and a MemoryPack struct deserialises with 0 B. All three are asserted by tests.
 - **Works under NativeAOT and trimming.** Writers and dispatchers are generated at compile time, with no `Type.GetType` or `MakeGenericType`. CI publishes and runs an AOT app with IL warnings as errors.
 - **Compile-time diagnostics.** ZO0001 to ZO0007 flag message types the generator cannot handle, such as interfaces, nested types or colliding names, at build time.
