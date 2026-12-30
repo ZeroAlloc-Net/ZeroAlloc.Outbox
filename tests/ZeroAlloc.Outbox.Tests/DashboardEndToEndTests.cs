@@ -13,10 +13,12 @@ namespace ZeroAlloc.Outbox.Tests;
 /// single scenario. Per-component behavior is covered in more depth by the other
 /// dashboard test suites.
 /// </summary>
+/// <remarks>
+/// Each test runs the worker's polls itself. A started worker polls in the background, so a test
+/// has to wait for it on a clock, which a starved runner overruns.
+/// </remarks>
 public sealed class DashboardEndToEndTests
 {
-    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
-
     [Fact]
     public async Task InMemory_FullFlow_DispatchPublishesEvent()
     {
@@ -24,10 +26,6 @@ public sealed class DashboardEndToEndTests
         services.AddLogging();
         services.AddOutbox().WithInMemoryStore().WithDashboardEvents();
         services.AddSingleton<IOutboxTypeDispatcher, SuccessDispatcher>();
-        services.Configure<OutboxOptions>(o =>
-        {
-            o.PollingInterval = TimeSpan.FromMilliseconds(50);
-        });
 
         await using var provider = services.BuildServiceProvider();
         var store = provider.GetRequiredService<IOutboxStore>();
@@ -41,11 +39,9 @@ public sealed class DashboardEndToEndTests
             provider.GetRequiredService<IOptions<OutboxOptions>>(),
             provider.GetRequiredService<ILogger<OutboxWorkerService>>());
 
-        using var cts = new CancellationTokenSource(TestTimeout);
-        await worker.StartAsync(cts.Token);
+        await worker.ProcessBatchAsync(CancellationToken.None);
 
-        var evt = await ReadUntilAsync<MessageDispatchedEvent>(subscription, cts.Token);
-        await worker.StopAsync(CancellationToken.None);
+        var evt = ReadFirst<MessageDispatchedEvent>(subscription);
 
         Assert.NotNull(evt);
         Assert.Equal(1, evt!.AttemptCount);
@@ -73,10 +69,6 @@ public sealed class DashboardEndToEndTests
         services.AddScoped<IOutboxStore>(sp => sp.GetRequiredService<EfCoreOutboxStore<DashboardTestDbContext>>());
         services.AddScoped<IOutboxTypeDispatcher, SuccessDispatcher>();
         services.AddSingleton<IOutboxDashboardEventPublisher, ChannelOutboxDashboardEventPublisher>();
-        services.Configure<OutboxOptions>(o =>
-        {
-            o.PollingInterval = TimeSpan.FromMilliseconds(50);
-        });
 
         await using var provider = services.BuildServiceProvider();
         var publisher = provider.GetRequiredService<IOutboxDashboardEventPublisher>();
@@ -93,11 +85,9 @@ public sealed class DashboardEndToEndTests
             provider.GetRequiredService<IOptions<OutboxOptions>>(),
             provider.GetRequiredService<ILogger<OutboxWorkerService>>());
 
-        using var cts = new CancellationTokenSource(TestTimeout);
-        await worker.StartAsync(cts.Token);
+        await worker.ProcessBatchAsync(CancellationToken.None);
 
-        var evt = await ReadUntilAsync<MessageDispatchedEvent>(subscription, cts.Token);
-        await worker.StopAsync(CancellationToken.None);
+        var evt = ReadFirst<MessageDispatchedEvent>(subscription);
 
         Assert.NotNull(evt);
         Assert.Equal(1, evt!.AttemptCount);
@@ -113,7 +103,6 @@ public sealed class DashboardEndToEndTests
         services.Configure<OutboxOptions>(o =>
         {
             o.MaxAttempts = 1;
-            o.PollingInterval = TimeSpan.FromMilliseconds(50);
         });
 
         await using var provider = services.BuildServiceProvider();
@@ -129,11 +118,9 @@ public sealed class DashboardEndToEndTests
             provider.GetRequiredService<IOptions<OutboxOptions>>(),
             provider.GetRequiredService<ILogger<OutboxWorkerService>>());
 
-        using var cts = new CancellationTokenSource(TestTimeout);
-        await worker.StartAsync(cts.Token);
+        await worker.ProcessBatchAsync(CancellationToken.None);
 
-        var deadEvt = await ReadUntilAsync<MessageDeadLetteredEvent>(subscription, cts.Token);
-        await worker.StopAsync(CancellationToken.None);
+        var deadEvt = ReadFirst<MessageDeadLetteredEvent>(subscription);
 
         Assert.NotNull(deadEvt);
 
@@ -150,18 +137,14 @@ public sealed class DashboardEndToEndTests
         after.Pending.Should().ContainSingle().Which.Id.Should().Be(id);
     }
 
-    private static async Task<T?> ReadUntilAsync<T>(
-        OutboxDashboardSubscription subscription,
-        CancellationToken ct)
+    // One poll publishes its events before it returns, so they are read without waiting.
+    private static T? ReadFirst<T>(OutboxDashboardSubscription subscription)
         where T : OutboxDashboardEvent
     {
-        while (await subscription.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+        while (subscription.Reader.TryRead(out var evt))
         {
-            while (subscription.Reader.TryRead(out var evt))
-            {
-                if (evt is T typed)
-                    return typed;
-            }
+            if (evt is T typed)
+                return typed;
         }
         return null;
     }
