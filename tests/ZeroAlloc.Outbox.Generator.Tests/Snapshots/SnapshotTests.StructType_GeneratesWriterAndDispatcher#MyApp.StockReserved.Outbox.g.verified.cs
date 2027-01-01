@@ -74,7 +74,6 @@ public static partial class OutboxServiceCollectionExtensions
                     sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));
             builder.Services.TryAddEnumerable(
                 ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, StockReservedOutboxTypeDispatcher>());
-            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, StockReservedOutboxTypeDispatcher>("MyApp.StockReserved");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.StockReserved>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.StockReserved>>();
         }
@@ -82,7 +81,6 @@ public static partial class OutboxServiceCollectionExtensions
         {
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::MyApp.StockReserved>, StockReservedOutboxWriter>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, StockReservedOutboxTypeDispatcher>();
-            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, StockReservedOutboxTypeDispatcher>("MyApp.StockReserved");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.StockReserved>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.StockReserved>>();
         }

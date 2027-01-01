@@ -72,7 +72,6 @@ public static partial class OutboxServiceCollectionExtensions
                     sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));
             builder.Services.TryAddEnumerable(
                 ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, PingMessageOutboxTypeDispatcher>());
-            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, PingMessageOutboxTypeDispatcher>("PingMessage");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::PingMessage>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::PingMessage>>();
         }
@@ -80,7 +79,6 @@ public static partial class OutboxServiceCollectionExtensions
         {
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::PingMessage>, PingMessageOutboxWriter>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, PingMessageOutboxTypeDispatcher>();
-            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, PingMessageOutboxTypeDispatcher>("PingMessage");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::PingMessage>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::PingMessage>>();
         }

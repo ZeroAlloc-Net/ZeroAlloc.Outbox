@@ -42,156 +42,26 @@ public sealed class OutboxWorkerAllocationTests
         resolutions.Should().Be(0, "an idle poll has nothing to dispatch");
     }
 
-    [Fact]
-    public void Batch_BuildsOnlyTheDispatchersOfTheTypesItCarries()
-    {
-        var built = new Dictionary<string, int>(StringComparer.Ordinal);
-        using var provider = BuildProvider(new SyncStore(3), services =>
-        {
-            // Registered the way the generator does it: once plain and once keyed by type name.
-            foreach (var name in new[] { TypeName, "MyApp.Other", "MyApp.Another" })
-            {
-                services.AddTransient<IOutboxTypeDispatcher>(_ => Build(name));
-                services.AddKeyedTransient<IOutboxTypeDispatcher>(name, (_, _) => Build(name));
-            }
-
-            IOutboxTypeDispatcher Build(string name)
-            {
-                built[name] = built.GetValueOrDefault(name) + 1;
-                return new NamedDispatcher(name, () => { });
-            }
-        });
-        var worker = CreateWorker(provider);
-
-        RunBatch(worker);
-        var afterFirst = new Dictionary<string, int>(built, StringComparer.Ordinal);
-        RunBatch(worker);
-        RunBatch(worker);
-
-        // The first batch builds every dispatcher once to learn which ones the container can build by key.
-        afterFirst["MyApp.Other"].Should().BeGreaterThan(0);
-        built["MyApp.Other"].Should().Be(afterFirst["MyApp.Other"], "no later batch carries that type");
-        built["MyApp.Another"].Should().Be(afterFirst["MyApp.Another"]);
-        built[TypeName].Should().Be(afterFirst[TypeName] + 2, "each later batch builds the one dispatcher it needs");
-    }
-
-    [Fact]
-    public void Batch_UsesTheDispatcherTheApplicationReplacedAGeneratedOneWith()
-    {
-        var generated = 0;
-        var replacement = 0;
-        using var provider = BuildProvider(new SyncStore(1), services =>
-        {
-            services.AddTransient<IOutboxTypeDispatcher>(_ => new NamedDispatcher(TypeName, () => generated++));
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(
-                TypeName, (_, _) => new NamedDispatcher(TypeName, () => generated++));
-
-            // Registered later, so it wins the plain sequence; the keyed registration knows nothing of it.
-            services.AddTransient<IOutboxTypeDispatcher>(_ => new ReplacementDispatcher(() => replacement++));
-        });
-        var worker = CreateWorker(provider);
-
-        RunBatch(worker);
-        RunBatch(worker);
-
-        replacement.Should().Be(2);
-        generated.Should().Be(0);
-    }
-
-    [Fact]
-    public void Batch_UsesTheReplacementWhenTheGeneratedDispatcherCannotBeBuilt()
-    {
-        // The application removed the generated plain registration and put its own in place. The keyed
-        // one is still there and needs a service the application has no use for, a serializer say.
-        var replacement = 0;
-        using var provider = BuildProvider(new SyncStore(1), services =>
-        {
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(
-                TypeName, (_, _) => throw new InvalidOperationException("No service for type 'IOutboxSerializer'."));
-            services.AddTransient<IOutboxTypeDispatcher>(_ => new ReplacementDispatcher(() => replacement++));
-        });
-        var worker = CreateWorker(provider);
-
-        RunBatch(worker);
-        RunBatch(worker);
-
-        replacement.Should().Be(2);
-    }
-
-    [Fact]
-    public void Batch_UsesTheReplacementWhenADecoratorGivesBothRegistrationsOneRuntimeType()
-    {
-        // WithTelemetry wraps every registration, plain and keyed, in one decorator type, so the
-        // runtime type of the keyed candidate and of the sequence winner is the same either way.
-        var generated = 0;
-        var replacement = 0;
-        using var provider = BuildProvider(new SyncStore(1), services =>
-        {
-            services.AddTransient<IOutboxTypeDispatcher>(
-                _ => new DecoratingDispatcher(new NamedDispatcher(TypeName, () => generated++)));
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(
-                TypeName, (_, _) => new DecoratingDispatcher(new NamedDispatcher(TypeName, () => generated++)));
-            services.AddTransient<IOutboxTypeDispatcher>(
-                _ => new DecoratingDispatcher(new ReplacementDispatcher(() => replacement++)));
-        });
-        var worker = CreateWorker(provider);
-
-        RunBatch(worker);
-        RunBatch(worker);
-        RunBatch(worker);
-
-        replacement.Should().Be(3, "every batch uses the application's replacement");
-        generated.Should().Be(0);
-    }
-
-    [Fact]
-    public void Batch_StillBuildsByKeyWhenADecoratorWrapsTheSameDispatcherInBothRegistrations()
-    {
-        var built = 0;
-        using var provider = BuildProvider(new SyncStore(1), services =>
-        {
-            services.AddTransient<IOutboxTypeDispatcher>(_ => Build());
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(TypeName, (_, _) => Build());
-            services.AddTransient<IOutboxTypeDispatcher>(_ => new DecoratingDispatcher(new NamedDispatcher("MyApp.Other", () => { })));
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(
-                "MyApp.Other", (_, _) => new DecoratingDispatcher(new NamedDispatcher("MyApp.Other", () => { })));
-
-            IOutboxTypeDispatcher Build()
-            {
-                built++;
-                return new DecoratingDispatcher(new NamedDispatcher(TypeName, () => { }));
-            }
-        });
-        var worker = CreateWorker(provider);
-
-        RunBatch(worker);
-        var afterFirst = built;
-        RunBatch(worker);
-        RunBatch(worker);
-
-        built.Should().Be(afterFirst + 2, "each later batch builds only the one dispatcher it needs");
-    }
-
     [OptimizedBuildFact]
-    public void PollOf50_AllocatesOnlyItsScopeItsDispatcherAndItsProgress()
+    public void PollOf50_AllocatesOnlyItsScopeItsDispatchersAndItsProgress()
     {
-        // The registration the generator emits: the dispatcher transient, plain and keyed by type name.
+        // 128 B for the poll's scope, 32 B for the batch's progress cursor, and the sequence of
+        // dispatchers: an array of 24 B plus 8 B per registered type, and a 32 B transient dispatcher
+        // per type, the size of a generated one. Nothing is allocated per entry.
+        // docs/performance.md quotes these figures.
+        MeasurePollOf50(registeredTypes: 1).Should().Be(224);
+        MeasurePollOf50(registeredTypes: 3).Should().Be(304, "each registered type adds 40 B");
+    }
+
+    private static long MeasurePollOf50(int registeredTypes)
+    {
         using var provider = BuildProvider(new SyncStore(50), services =>
         {
-            services.AddTransient<IOutboxTypeDispatcher>(_ => new NamedDispatcher(TypeName, static () => { }));
-            services.AddKeyedTransient<IOutboxTypeDispatcher>(
-                TypeName, static (_, _) => new NamedDispatcher(TypeName, static () => { }));
+            for (var i = 0; i < registeredTypes; i++)
+                services.AddTransient<IOutboxTypeDispatcher>(_ => new GeneratedShapeDispatcher(s_dependency, s_dependency));
         });
         var worker = CreateWorker(provider);
-        RunBatch(worker); // the first batch builds every dispatcher once, to learn which are keyed
-
-        var bytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(worker));
-
-        // 128 B for the poll's scope, 32 B for the dispatcher the batch carries, and 32 B for the
-        // batch's progress cursor. Nothing is allocated per entry, and the figure does not grow
-        // with the number of registered types. It was 216 B while every batch resolved the whole
-        // sequence into an array. docs/performance.md quotes this figure.
-        bytes.Should().Be(192);
+        return AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(worker));
     }
 
     [OptimizedBuildFact]
@@ -256,61 +126,10 @@ public sealed class OutboxWorkerAllocationTests
         var manyBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(many));
 
         // 32 more messages. Each awaits a dispatch and a mark that have not completed when awaited,
-        // and a renewal before them once the claim is old enough. The pooled state machines of ProcessEntryAsync and RecordOutcomeAsync are reused,
-        // so a message costs nothing (736 B per message before they were pooled).
+        // and a renewal before them once the claim is old enough. The pooled state machines of
+        // ProcessEntryAsync and RecordOutcomeAsync are reused, so a message costs nothing. It was
+        // 736 B per message before they were pooled.
         (manyBytes - oneBytes).Should().Be(0);
-    }
-
-    [OptimizedBuildFact]
-    public void DispatchLoop_ResolvesOnlyTheTypesInTheBatch()
-    {
-        // The three types are the generator's own output, registered the way a consumer does.
-        var typeName = new StructEnqueueMessageOutboxTypeDispatcher(new DefaultSerializer(), new NoOpMessageDispatcher())
-            .TypeName;
-        using var oneProvider = BuildGeneratedProvider(new SyncStore(5, typeName: typeName),
-            builder => builder.AddStructEnqueueMessageOutbox());
-        using var threeProvider = BuildGeneratedProvider(new SyncStore(5, typeName: typeName),
-            builder => builder.AddStructEnqueueMessageOutbox().AddClassEnqueueMessageOutbox()
-                .AddMemoryPackStructMessageOutbox());
-        var one = CreateWorker(oneProvider);
-        var three = CreateWorker(threeProvider);
-
-        var oneBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(one));
-        var threeBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(three));
-
-        // Registering two more message types costs a batch that does not carry them nothing.
-        (threeBytes - oneBytes).Should().Be(0);
-    }
-
-    private static ServiceProvider BuildGeneratedProvider(IOutboxStore store, Action<IOutboxBuilder> register)
-    {
-        var services = new ServiceCollection();
-        services.AddSingleton<IOutboxStore>(store);
-        services.AddSingleton<IOutboxSerializer>(new DefaultSerializer());
-        services.AddSingleton<IOutboxDispatcher<StructEnqueueMessage>>(new NoOpMessageDispatcher());
-        services.AddSingleton<IOutboxDispatcher<ClassEnqueueMessage>>(new NoOpMessageDispatcher());
-        services.AddSingleton<IOutboxDispatcher<MemoryPackStructMessage>>(new NoOpMessageDispatcher());
-        register(services.AddOutbox());
-        return services.BuildServiceProvider();
-    }
-
-    /// <summary>Hands out default values: the dispatch under test does not read the message.</summary>
-    private sealed class DefaultSerializer : IOutboxSerializer
-    {
-        public ReadOnlyMemory<byte> Serialize<T>(T value) => ReadOnlyMemory<byte>.Empty;
-
-        public T Deserialize<T>(ReadOnlyMemory<byte> data) => default!;
-    }
-
-    private sealed class NoOpMessageDispatcher
-        : IOutboxDispatcher<StructEnqueueMessage>, IOutboxDispatcher<ClassEnqueueMessage>,
-            IOutboxDispatcher<MemoryPackStructMessage>
-    {
-        public ValueTask DispatchAsync(StructEnqueueMessage message, CancellationToken ct) => ValueTask.CompletedTask;
-
-        public ValueTask DispatchAsync(ClassEnqueueMessage message, CancellationToken ct) => ValueTask.CompletedTask;
-
-        public ValueTask DispatchAsync(MemoryPackStructMessage message, CancellationToken ct) => ValueTask.CompletedTask;
     }
 
     private static ServiceProvider BuildProvider(IOutboxStore store, Action<IServiceCollection> configure)
@@ -344,48 +163,25 @@ public sealed class OutboxWorkerAllocationTests
             throw new InvalidOperationException("Every call in the batch should complete synchronously.");
     }
 
+    private static readonly object s_dependency = new();
+
+    /// <summary>Holds a serializer and a dispatcher, as a generated one does, and so has its size.</summary>
+    private sealed class GeneratedShapeDispatcher(object serializer, object dispatcher) : IOutboxTypeDispatcher
+    {
+        public string TypeName => OutboxWorkerAllocationTests.TypeName;
+
+        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+            => ReferenceEquals(serializer, dispatcher) ? ValueTask.CompletedTask : throw new InvalidOperationException();
+    }
+
     private sealed class NoOpDispatcher(bool pending = false) : IOutboxTypeDispatcher
     {
-        private readonly InlineSource<bool> _source = new();
+        private readonly InlineSource<bool>? _source = pending ? new() : null;
 
         public string TypeName => OutboxWorkerAllocationTests.TypeName;
 
         public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
-            => pending ? new ValueTask(_source.Start(true), _source.Version) : ValueTask.CompletedTask;
-    }
-
-    private sealed class NamedDispatcher(string typeName, Action onDispatch) : IOutboxTypeDispatcher
-    {
-        public string TypeName => typeName;
-
-        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
-        {
-            onDispatch();
-            return ValueTask.CompletedTask;
-        }
-    }
-
-    /// <summary>Stands in for a decorator such as the telemetry one: one runtime type over any inner dispatcher.</summary>
-    private sealed class DecoratingDispatcher(IOutboxTypeDispatcher inner)
-        : IOutboxTypeDispatcher, IDecoratedOutboxTypeDispatcher
-    {
-        public IOutboxTypeDispatcher Inner => inner;
-
-        public string TypeName => inner.TypeName;
-
-        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
-            => inner.DispatchAsync(payload, ct);
-    }
-
-    private sealed class ReplacementDispatcher(Action onDispatch) : IOutboxTypeDispatcher
-    {
-        public string TypeName => OutboxWorkerAllocationTests.TypeName;
-
-        public ValueTask DispatchAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
-        {
-            onDispatch();
-            return ValueTask.CompletedTask;
-        }
+            => _source is null ? ValueTask.CompletedTask : new ValueTask(_source.Start(true), _source.Version);
     }
 
     /// <summary>
@@ -432,7 +228,7 @@ public sealed class OutboxWorkerAllocationTests
         private readonly bool _pending;
         private readonly InlineSource<bool> _bool = new();
 
-        public SyncStore(int count, bool pending = false, string typeName = OutboxWorkerAllocationTests.TypeName)
+        public SyncStore(int count, bool pending = false)
         {
             _pending = pending;
             var batch = new List<OutboxEntry>(count);
@@ -441,7 +237,7 @@ public sealed class OutboxWorkerAllocationTests
                 batch.Add(new OutboxEntry
                 {
                     Id = OutboxMessageId.New(),
-                    TypeName = typeName,
+                    TypeName = OutboxWorkerAllocationTests.TypeName,
                     RawPayload = [1],
                     RetryCount = 0,
                     CreatedAt = DateTimeOffset.UnixEpoch,

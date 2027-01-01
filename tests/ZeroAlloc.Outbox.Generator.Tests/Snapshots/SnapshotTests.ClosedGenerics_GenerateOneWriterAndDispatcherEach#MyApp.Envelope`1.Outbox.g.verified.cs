@@ -119,7 +119,6 @@ public static partial class OutboxServiceCollectionExtensions
                     sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));
             builder.Services.TryAddEnumerable(
                 ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfOrderPlacedOutboxTypeDispatcher>());
-            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfOrderPlacedOutboxTypeDispatcher>("MyApp.Envelope<MyApp.OrderPlaced>");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.Envelope<global::MyApp.OrderPlaced>>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.Envelope<global::MyApp.OrderPlaced>>>();
             builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::MyApp.Envelope<global::MyApp.StockReserved>>>(
@@ -129,7 +128,6 @@ public static partial class OutboxServiceCollectionExtensions
                     sp.GetRequiredService<global::ZeroAlloc.Outbox.IOutboxSerializer>()));
             builder.Services.TryAddEnumerable(
                 ServiceDescriptor.Transient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfStockReservedOutboxTypeDispatcher>());
-            builder.Services.TryAddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfStockReservedOutboxTypeDispatcher>("MyApp.Envelope<MyApp.StockReserved>");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.Envelope<global::MyApp.StockReserved>>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.Envelope<global::MyApp.StockReserved>>>();
         }
@@ -137,12 +135,10 @@ public static partial class OutboxServiceCollectionExtensions
         {
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::MyApp.Envelope<global::MyApp.OrderPlaced>>, EnvelopeOfOrderPlacedOutboxWriter>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfOrderPlacedOutboxTypeDispatcher>();
-            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfOrderPlacedOutboxTypeDispatcher>("MyApp.Envelope<MyApp.OrderPlaced>");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.Envelope<global::MyApp.OrderPlaced>>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.Envelope<global::MyApp.OrderPlaced>>>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxWriter<global::MyApp.Envelope<global::MyApp.StockReserved>>, EnvelopeOfStockReservedOutboxWriter>();
             builder.Services.AddTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfStockReservedOutboxTypeDispatcher>();
-            builder.Services.AddKeyedTransient<global::ZeroAlloc.Outbox.IOutboxTypeDispatcher, EnvelopeOfStockReservedOutboxTypeDispatcher>("MyApp.Envelope<MyApp.StockReserved>");
             builder.Services.TryAddTransient<global::ZeroAlloc.Outbox.IOutboxDispatcher<global::MyApp.Envelope<global::MyApp.StockReserved>>,
                 global::ZeroAlloc.Outbox.DefaultOutboxDispatcher<global::MyApp.Envelope<global::MyApp.StockReserved>>>();
         }
