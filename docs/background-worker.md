@@ -12,7 +12,7 @@ sidebar_position: 7
 
 1. Create a fresh DI scope (isolates EF Core `DbContext` per batch).
 2. Build an `OutboxLease` from `OutboxOptions.HostId` and `OutboxOptions.LeaseDuration`, and claim up to `BatchSize` due entries with it via `ClaimPendingAsync`. Claiming atomically leases the rows to this host, so a second host polling the same store cannot claim them too.
-3. For each claimed entry, renew its lease, then look up the registered `IOutboxTypeDispatcher` by `TypeName`.
+3. For each claimed entry, renew its lease once a quarter of `LeaseDuration` has run since the claim (a quicker batch spends no renewal statements), then look up the registered `IOutboxTypeDispatcher` by `TypeName`.
    - If the renewal fails, another host may already own the row — the worker skips it without dispatching, and counts it on `outbox.lease.lost` with `reason=renew-failed`.
 4. Dispatch. On success mark the entry `Succeeded`. On failure increment `RetryCount` and schedule the next retry or dead-letter. Each mark carries the lease and returns whether it moved the row.
    - If a mark returns `false`, the message is no longer pending under this host's lease: another host took it over after the lease expired mid-dispatch, and may have already completed it, or an operator cancelled it from the dashboard. This is not a dispatch failure: the worker counts it on `outbox.lease.lost` with `reason=completed-elsewhere` and continues the batch.
@@ -59,7 +59,7 @@ An entry is also dead-lettered immediately (attempt 0) if no `IOutboxTypeDispatc
 | `BatchSize` | `int` | `50` | Maximum number of entries claimed per cycle. Must be greater than zero |
 | `MaxAttempts` | `int` | `5` | Dispatch attempts before dead-lettering. Must be at least 1 |
 | `RetryBaseDelay` | `TimeSpan` | `00:00:02` | Base delay for exponential back-off calculation |
-| `LeaseDuration` | `TimeSpan` | `00:05:00` | How long a claim or renewal lasts. Must be greater than zero and at most one day, and must exceed the slowest single dispatch |
+| `LeaseDuration` | `TimeSpan` | `00:05:00` | How long a claim or renewal lasts. Must be greater than zero and at most one day, and must exceed the slowest single dispatch by a third |
 | `HostId` | `string` | `"{MachineName}:{guid}"`, fixed per process | Identifies this process as the lease holder. Must not be empty or whitespace, and at most 128 characters; set it explicitly when several `IHost`s share a process |
 
 Every rule above is checked when the options are built, so a bad value fails at startup with an `OptionsValidationException` rather than stalling the worker. The one-day cap on `LeaseDuration` bounds how long a crashed host's claimed messages stay unclaimable.

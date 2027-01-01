@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -73,6 +74,12 @@ public sealed class OutboxWorkerService : BackgroundService
     /// handles one message at a time, so only one budget is ever running.
     /// </summary>
     private CancellationTokenSource? _bookkeeping;
+
+    /// <summary>
+    /// The clock the lease-age check reads. A test seam: tests that need a batch to outlast part
+    /// of the lease advance it, instead of sleeping.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     public OutboxWorkerService(
         IServiceScopeFactory scopeFactory,
@@ -186,10 +193,13 @@ public sealed class OutboxWorkerService : BackgroundService
             : services.GetRequiredKeyedService<IOutboxStore>(_pipeline);
 
         var lease = new OutboxLease(_options.HostId, _options.LeaseDuration);
+
+        // Taken before the claim, so the lease the store grants never ends before this clock says it does.
+        var claimStarted = Clock.GetTimestamp();
         var entries = await store.ClaimPendingAsync(_options.BatchSize, lease, ct).ConfigureAwait(false);
         if (entries.Count == 0) return;
 
-        var progress = new BatchProgress();
+        var progress = new BatchProgress(claimStarted);
         try
         {
             // Resolved inside the try: should a dispatcher fail to build, the batch hands its
@@ -312,7 +322,10 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task ProcessEntryAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    // Pooled: the worker awaits each of these exactly once and nothing else touches them, so the
+    // state-machine box is reused rather than allocated per message.
+    private async ValueTask ProcessEntryAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         IOutboxTypeDispatcher[] dispatchers,
@@ -326,8 +339,10 @@ public sealed class OutboxWorkerService : BackgroundService
 
         // Renew before acting on the message at all, including dead-lettering it for a
         // missing dispatcher. If the lease expired while earlier entries in the batch were
-        // handled, another host may already own this message.
-        if (!await store.RenewLeaseAsync(entry.Id, lease, ct).ConfigureAwait(false))
+        // handled, another host may already own this message. While the claim is young the lease
+        // still covers the message for most of its duration, so the round trip is skipped.
+        if (progress.LeaseNeedsRenewal(lease.Duration, Clock)
+            && !await store.RenewLeaseAsync(entry.Id, lease, ct).ConfigureAwait(false))
         {
             progress.Next++;
             _leaseLost.Add(1, MessageTags(entry.TypeName, "renew-failed"));
@@ -387,7 +402,8 @@ public sealed class OutboxWorkerService : BackgroundService
     /// The dashboard event that follows is published on <paramref name="stoppingToken"/>, not
     /// on that budget.
     /// </remarks>
-    private async Task RecordOutcomeAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RecordOutcomeAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -495,6 +511,7 @@ public sealed class OutboxWorkerService : BackgroundService
     /// By the time an event is published the batch cursor is past the entry, so a stop that
     /// propagates from here releases nothing that was dispatched.
     /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SafePublishAsync(
         IOutboxDashboardEventPublisher publisher,
         OutboxDashboardEvent evt,
@@ -511,7 +528,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task DeadLetterMissingDispatcherAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask DeadLetterMissingDispatcherAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -540,7 +558,8 @@ public sealed class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task HandleDispatchFailureAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask HandleDispatchFailureAsync(
         IOutboxStore store,
         IOutboxDashboardEventPublisher? publisher,
         OutboxEntry entry,
@@ -606,8 +625,19 @@ public sealed class OutboxWorkerService : BackgroundService
     /// entry once that entry's dispatch has run, before its outcome is recorded, so a batch that
     /// ends early never releases a message that was already dispatched.
     /// </summary>
-    private sealed class BatchProgress
+    private sealed class BatchProgress(long claimStarted)
     {
         public int Next;
+
+        /// <summary>
+        /// True once a quarter of the lease has run since the claim began. Until then the claim's
+        /// own lease leaves a dispatch at least three quarters of <see cref="OutboxLease.Duration"/>,
+        /// so the renewal that would restore the rest is not worth a statement per message.
+        /// </summary>
+        public bool LeaseNeedsRenewal(TimeSpan duration, TimeProvider clock)
+            => clock.GetElapsedTime(claimStarted) >= duration / RenewAfterFraction;
     }
+
+    /// <summary>The lease is renewed per message once 1/this of its duration has run since the claim.</summary>
+    private const int RenewAfterFraction = 4;
 }

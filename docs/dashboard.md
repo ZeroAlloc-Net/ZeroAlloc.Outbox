@@ -37,7 +37,7 @@ Messages awaiting their first dispatch attempt. Each row shows the message type,
 Both actions respect a worker's lease on the message:
 
 - **Force dispatch** on a message a worker has claimed does not take it from that worker. It is dispatched by the holder, or, if the holder crashed, by another host once the lease expires — which can take up to `LeaseDuration`.
-- **Cancel** does not stop a dispatch already in flight. The worker finishes it, finds the message gone when it marks the outcome, and reports it on `outbox.lease.lost` with `reason=completed-elsewhere`. The message may therefore still be delivered once.
+- **Cancel** does not stop a dispatch already in flight. The worker finishes it, finds the message gone when it marks the outcome, and reports it on `outbox.lease.lost` with `reason=completed-elsewhere`. The message may therefore still be delivered once. The same holds for a message the worker has claimed but not started on yet, one that waits behind earlier messages of its batch: while the claim is younger than a quarter of `LeaseDuration` the worker does not renew the lease before each message, so it only learns of the cancel from the failed renewal once the claim is older than that, and a message cancelled before then can still be dispatched. With the default 5 minute lease the window lasts up to 75 seconds after the claim started. Lower `OutboxOptions.LeaseDuration` to narrow it.
 
 Every action, including `Requeue` on the Dead-lettered tab, checks the message's state and applies the change in one step. If a worker has dispatched or dead-lettered the message, or another operator has acted on it, since the tab was loaded, the action is rejected with `422` and leaves that outcome in place instead of overwriting it.
 
