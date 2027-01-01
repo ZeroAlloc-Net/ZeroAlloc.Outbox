@@ -226,6 +226,13 @@ public sealed class OutboxWorkerAllocationTests
 
     [OptimizedBuildFact]
     public void DispatchLoop_WithPendingStore_AllocatesNothingPerMessage()
+        => AssertPendingStoreAllocatesNothingPerMessage(renews: false);
+
+    [OptimizedBuildFact]
+    public void DispatchLoop_WithPendingStoreAndRenewals_AllocatesNothingPerMessage()
+        => AssertPendingStoreAllocatesNothingPerMessage(renews: true);
+
+    private static void AssertPendingStoreAllocatesNothingPerMessage(bool renews)
     {
         var oneStore = new SyncStore(1, pending: true);
         var manyStore = new SyncStore(33, pending: true);
@@ -235,12 +242,21 @@ public sealed class OutboxWorkerAllocationTests
             services.AddSingleton<IOutboxTypeDispatcher>(new NoOpDispatcher(pending: true)));
         var one = CreateWorker(oneProvider);
         var many = CreateWorker(manyProvider);
+        if (renews)
+        {
+            // By this clock the claim is older than a quarter of its lease at every message.
+            one.Clock = new LeapingClock();
+            many.Clock = new LeapingClock();
+        }
+
+        RunBatch(many);
+        manyStore.Renewals.Should().Be(renews ? 33 : 0);
 
         var oneBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(one));
         var manyBytes = AllocationGate.MeasureBytesPerCall(Iterations, () => RunBatch(many));
 
-        // 32 more messages. Each awaits a renew, a dispatch and a mark that have not completed when
-        // awaited. The pooled state machines of ProcessEntryAsync and RecordOutcomeAsync are reused,
+        // 32 more messages. Each awaits a dispatch and a mark that have not completed when awaited,
+        // and a renewal before them once the claim is old enough. The pooled state machines of ProcessEntryAsync and RecordOutcomeAsync are reused,
         // so a message costs nothing (736 B per message before they were pooled).
         (manyBytes - oneBytes).Should().Be(0);
     }
@@ -309,6 +325,16 @@ public sealed class OutboxWorkerAllocationTests
         provider.GetRequiredService<IServiceScopeFactory>(),
         Options.Create(new OutboxOptions { HostId = "alloc-test", BatchSize = 64 }),
         NullLogger<OutboxWorkerService>.Instance);
+
+    /// <summary>A clock on which an hour passes between any two readings.</summary>
+    private sealed class LeapingClock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _ticks += TimeSpan.TicksPerHour;
+    }
 
     private static void RunBatch(OutboxWorkerService worker)
     {
@@ -432,7 +458,13 @@ public sealed class OutboxWorkerAllocationTests
         public ValueTask<IReadOnlyList<OutboxEntry>> ClaimPendingAsync(int batchSize, OutboxLease lease, CancellationToken ct)
             => new(_batch);
 
-        public ValueTask<bool> RenewLeaseAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct) => Bool();
+        public int Renewals { get; private set; }
+
+        public ValueTask<bool> RenewLeaseAsync(OutboxMessageId id, OutboxLease lease, CancellationToken ct)
+        {
+            Renewals++;
+            return Bool();
+        }
 
         public ValueTask<int> ReleaseLeasesAsync(IReadOnlyList<OutboxMessageId> ids, OutboxLease lease, CancellationToken ct)
             => new(0);

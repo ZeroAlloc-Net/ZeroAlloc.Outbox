@@ -20,7 +20,7 @@ The **transactional outbox pattern** solves the problem by treating the message 
 2. A separate background worker polls the outbox table and dispatches each message to its destination (message broker, HTTP endpoint, etc.).
 3. Once a message is dispatched successfully, mark it as succeeded. If dispatch fails, retry with back-off until a maximum attempt count is reached, then dead-letter.
 
-The worker uses **at-least-once delivery**: a message may be dispatched more than once. That still happens after the change below — a duplicate now requires a single dispatch to outlive `LeaseDuration`, or a host to die after dispatching but before marking — so downstream consumers should be idempotent, or use the outbox entry ID as an idempotency key.
+The worker uses **at-least-once delivery**: a message may be dispatched more than once. That still happens after the change below — a duplicate now requires a single dispatch to outlive what is left of its lease, at least three quarters of `LeaseDuration`, or a host to die after dispatching but before marking — so downstream consumers should be idempotent, or use the outbox entry ID as an idempotency key.
 
 ## The claim, renew and release model
 

@@ -97,7 +97,7 @@ dead-lettering on the first failure, or spinning without a pause. They now fail 
 ```csharp
 builder.Services.AddOutbox(options =>
 {
-    options.LeaseDuration = TimeSpan.FromMinutes(2); // longer than your slowest dispatcher call
+    options.LeaseDuration = TimeSpan.FromMinutes(2); // at least a third longer than your slowest dispatch
     options.HostId = $"orders-api:{Environment.MachineName}";
 });
 ```
@@ -121,8 +121,8 @@ dispatching. Keep clock skew well below `LeaseDuration`.
 ## Delivery guarantee
 
 Delivery is still **at-least-once**, exactly as before. What changed is *when* a duplicate can
-happen: it now requires a single dispatch to outlive `LeaseDuration` (so another host claims and
-redelivers the same message while the first is still working on it), or a host to die after
-dispatching but before marking — the same case that already existed in v2.x. Size `LeaseDuration`
-generously above your slowest dispatcher call and duplicates from scaling out become vanishingly
+happen: it now requires a single dispatch to outlive what is left of its lease, at least three
+quarters of `LeaseDuration` (so another host claims and redelivers the same message while the first
+is still working on it), or a host to die after dispatching but before marking — the same case that
+already existed in v2.x. Size `LeaseDuration` at least a third above your slowest dispatcher call and duplicates from scaling out become vanishingly
 rare rather than routine.

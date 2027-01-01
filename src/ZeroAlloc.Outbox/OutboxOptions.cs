@@ -24,7 +24,7 @@ public sealed class OutboxOptions
     /// The worker renews the lease right before dispatching each message once a quarter of it has
     /// run since the claim, and relies on the claim's own lease before that. A dispatch therefore
     /// always has at least three quarters of this duration, so it must exceed the slowest single
-    /// dispatch by a third, not the whole batch. When a dispatch outlives it, another
+    /// dispatch by a third, not the whole batch. When a dispatch outlives what is left of the lease, another
     /// host may claim and dispatch the same message. Must be greater than zero and at most
     /// one day.
     /// </remarks>
