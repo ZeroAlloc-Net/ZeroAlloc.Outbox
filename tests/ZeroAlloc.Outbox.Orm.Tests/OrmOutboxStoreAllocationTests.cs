@@ -169,7 +169,7 @@ public sealed class OrmOutboxStoreAllocationTests
         var wrapped = Least(() => MeasureEnqueue(() => store.EnqueueAsync("Test.Cmd", s_small, dbTransaction, default)));
         var direct = Least(() => MeasureEnqueue(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, asyncTransaction, default)));
 
-        // It was 32 B, the AdapterDbTransaction built for every call.
+        // It was 40 B, the AdapterDbTransaction built for every call.
         (wrapped - direct).Should().Be(0);
     }
 
@@ -207,46 +207,32 @@ public sealed class OrmOutboxStoreAllocationTests
     }
 
     [Fact]
-    public async Task One_Enqueue_Per_Transaction_Pays_Only_For_The_Wrapper_It_Always_Paid_For()
+    public async Task One_Enqueue_Per_Transaction_Pays_Only_For_The_Wrapper()
     {
         // The common unit of work: a fresh transaction, one enqueue, a commit. Nothing is reused
-        // between calls, so the cache must not cost such a call anything on top of the wrapper
-        // main always built: its 40 B over the insert on a wrapper built beforehand, which is the
-        // 32 B AdapterDbTransaction and 8 B of the async path. Each reading is the least of many
-        // fresh transactions, which drops tier-up noise; the insert's own cost cancels out.
+        // between calls, so the cache must not cost such a call anything on top of the one
+        // AdapterDbTransaction it needs, 40 B. The other side builds that wrapper itself, so the
+        // difference is 0 B. A cache entry per call would show as 56 B.
         await using var fx = new SqliteFixture();
         await fx.MigrateAsync();
         var connection = (AdapterDbConnection)await fx.ConnectAsync();
+        var raw = (DbConnection)connection;
         var store = new OrmOutboxStore(connection);
 
-        var wrapped = long.MaxValue;
-        var direct = long.MaxValue;
-        for (var i = 0; i < 300; i++)
+        var wrapped = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
         {
-            var tx = await ((DbConnection)connection).BeginTransactionAsync();
-            await using (tx.ConfigureAwait(false))
-            {
-                wrapped = Math.Min(wrapped, BytesOf(() => store.EnqueueAsync("Test.Cmd", s_small, tx, default)));
-                await tx.CommitAsync();
-            }
+            using var transaction = raw.BeginTransaction();
+            Run(() => store.EnqueueAsync("Test.Cmd", s_small, transaction, default));
+            transaction.Commit();
+        }));
+        var direct = Least(() => AllocationGate.MeasureBytesPerCall(200, () =>
+        {
+            using var transaction = raw.BeginTransaction();
+            Run(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, new AdapterDbTransaction(transaction, connection), default));
+            transaction.Commit();
+        }));
 
-            var tx2 = await ((DbConnection)connection).BeginTransactionAsync();
-            await using (tx2.ConfigureAwait(false))
-            {
-                var prebuilt = new AdapterDbTransaction(tx2, connection);
-                direct = Math.Min(direct, BytesOf(() => store.EnqueueInTransactionAsync("Test.Cmd", s_small, prebuilt, default)));
-                await tx2.CommitAsync();
-            }
-        }
-
-        (wrapped - direct).Should().Be(40, "what origin/main allocated, and no cache entry for a transaction used once");
-    }
-
-    private static long BytesOf(Func<ValueTask> enqueue)
-    {
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        Run(enqueue);
-        return GC.GetAllocatedBytesForCurrentThread() - before;
+        (wrapped - direct).Should().Be(0, "a transaction used once gets no cache entry");
     }
 
     private static readonly byte[] s_small = [1, 2, 3];
