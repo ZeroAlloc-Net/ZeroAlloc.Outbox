@@ -13,7 +13,7 @@ The "ZeroAlloc" name refers to the dispatch path:
 - The `IOutboxTypeDispatcher` implementation is generated at compile time — no `Dictionary<string, Delegate>`, no `MethodInfo.Invoke`, no generic instantiation at runtime.
 - The type discriminator (`TypeName` string) is a compile-time constant in the generated class — no string formatting on the hot path.
 - Deserialization allocates what the message itself needs, such as a class instance and its strings, but the infrastructure around it does not. A struct message is not boxed.
-- The worker allocates per poll and per batch, not per message: the poll's DI scope, the registered dispatchers, and the batch's progress cursor. `OutboxWorkerAllocationTests` asserts that a message adds 0 B, also when the store and the dispatcher suspend on every call.
+- The worker allocates per poll and per batch, not per message: the poll's DI scope, the registered dispatchers, and the batch's progress cursor. `OutboxWorkerAllocationTests` asserts that a message adds 0 B, also when the store and the dispatcher suspend on every call. That holds without dashboard events: with `WithDashboardEvents()` the worker also creates one event object for each message it reports.
 
 ## Enqueue serialization
 
@@ -76,7 +76,7 @@ The head-to-head dispatch tick below claims and marks, but does not renew, so it
 |---|---:|
 | Idle, nothing claimed | 128 B, the poll's DI scope |
 | Claims and dispatches 50 entries | 224 B with one registered type: the scope, the dispatcher and its array, and the batch's progress cursor |
-| The same, with a store and dispatcher that suspend on every call, with and without a lease renewal per message | 0 B more per message: a poll of 33 messages allocates exactly what a poll of 1 does, since the per-message state machines are pooled. The test asserts that difference, not an absolute total |
+| The same, with a store and dispatcher that suspend on every call, with and without a lease renewal per message | 0 B more per message: a poll of 33 messages allocates exactly what a poll of 1 does, since the per-message state machines are pooled. The test asserts that difference, not an absolute total, and runs without dashboard events |
 
 Each batch builds every registered dispatcher, so each further registered type adds 40 B to a batch: 32 B for its dispatcher and 8 B in the array that holds them.
 
