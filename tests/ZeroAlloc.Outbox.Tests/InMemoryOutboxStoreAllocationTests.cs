@@ -47,18 +47,27 @@ public sealed class InMemoryOutboxStoreAllocationTests
     {
         using var store = new InMemoryOutboxStore();
         Task? cancel = null;
+        var lockIsFree = false;
 
         // The hook runs after the entry is visible to the dashboard and before it is indexed, the
-        // window in which an operator can cancel it. The cancel runs on its own thread and the
-        // hook waits briefly for it: it finishes at once when nothing orders it after the enqueue,
-        // and blocks on the entry lock, until the enqueue is done, when the enqueue holds that lock.
+        // window in which an operator can cancel it. A cancel takes the entry lock, so it is ordered
+        // after the indexing exactly when the enqueue holds that lock here. Another thread checks
+        // that, as the lock is re-entrant, and no outcome depends on when the cancel gets to run.
         await store.EnqueueAsync("T", s_payload, null, default, entry =>
         {
+            var probe = new Thread(() =>
+            {
+                lockIsFree = Monitor.TryEnter(entry);
+                if (lockIsFree)
+                    Monitor.Exit(entry);
+            });
+            probe.Start();
+            probe.Join();
             cancel = Task.Run(() => store.CancelAsync(entry.Id, default).AsTask());
-            cancel.Wait(TimeSpan.FromMilliseconds(250));
         });
         await cancel!;
 
+        lockIsFree.Should().BeFalse("a cancel must wait until the entry is indexed");
         store.AllEntries().Should().BeEmpty();
         store.PendingCount.Should().Be(0, "a cancelled message must not stay in the pending index");
     }

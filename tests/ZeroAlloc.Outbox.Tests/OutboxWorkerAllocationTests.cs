@@ -99,6 +99,26 @@ public sealed class OutboxWorkerAllocationTests
     }
 
     [Fact]
+    public void Batch_UsesTheReplacementWhenTheGeneratedDispatcherCannotBeBuilt()
+    {
+        // The application removed the generated plain registration and put its own in place. The keyed
+        // one is still there and needs a service the application has no use for, a serializer say.
+        var replacement = 0;
+        using var provider = BuildProvider(new SyncStore(1), services =>
+        {
+            services.AddKeyedTransient<IOutboxTypeDispatcher>(
+                TypeName, (_, _) => throw new InvalidOperationException("No service for type 'IOutboxSerializer'."));
+            services.AddTransient<IOutboxTypeDispatcher>(_ => new ReplacementDispatcher(() => replacement++));
+        });
+        var worker = CreateWorker(provider);
+
+        RunBatch(worker);
+        RunBatch(worker);
+
+        replacement.Should().Be(2);
+    }
+
+    [Fact]
     public void Batch_UsesTheReplacementWhenADecoratorGivesBothRegistrationsOneRuntimeType()
     {
         // WithTelemetry wraps every registration, plain and keyed, in one decorator type, so the

@@ -294,7 +294,7 @@ public sealed class OutboxWorkerService : BackgroundService
         return resolved as IOutboxTypeDispatcher[] ?? resolved.ToArray();
     }
 
-    private static HashSet<string> FindKeyedTypeNames(
+    private HashSet<string> FindKeyedTypeNames(
         IServiceProvider services, IOutboxTypeDispatcher[] dispatchers, Dictionary<string, int> index)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -303,7 +303,7 @@ public sealed class OutboxWorkerService : BackgroundService
 
         foreach (var (typeName, position) in index)
         {
-            if (keyed.GetKeyedService(typeof(IOutboxTypeDispatcher), typeName) is IOutboxTypeDispatcher candidate
+            if (TryBuildKeyed(keyed, typeName) is { } candidate
                 && UnderlyingType(candidate) == UnderlyingType(dispatchers[position])
                 && string.Equals(candidate.TypeName, typeName, StringComparison.Ordinal))
             {
@@ -312,6 +312,26 @@ public sealed class OutboxWorkerService : BackgroundService
         }
 
         return names;
+    }
+
+    /// <summary>
+    /// The keyed dispatcher of <paramref name="typeName"/>, or null when there is none or it cannot
+    /// be built. An application that replaces a generated dispatcher leaves its keyed registration
+    /// behind, and need not register what that one depends on. The sequence has the replacement.
+    /// </summary>
+    private IOutboxTypeDispatcher? TryBuildKeyed(IKeyedServiceProvider keyed, string typeName)
+    {
+        try
+        {
+            return keyed.GetKeyedService(typeof(IOutboxTypeDispatcher), typeName) as IOutboxTypeDispatcher;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex,
+                "The keyed outbox dispatcher for {TypeName} could not be built; using the one registered without a key.",
+                typeName);
+            return null;
+        }
     }
 
     /// <summary>
