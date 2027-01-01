@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.1.0](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/compare/v5.0.4...v5.1.0) (2027-01-01)
+
+
+### Performance Improvements
+
+* cut the worker's per-message and per-batch allocations and statements ([#547](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/issues/547)) ([0636fff](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/commit/0636fffedbb0d22e338d38527016a250cfbf1bb6))
+
 ## [5.0.4](https://github.com/ZeroAlloc-Net/ZeroAlloc.Outbox/compare/v5.0.3...v5.0.4) (2026-12-18)
 
 
