@@ -6,7 +6,7 @@
   <ItemGroup>
     <!-- src stays on the ZeroAlloc.Mediator 5.1.5 floor it ships with; the tests run against
          the newest major so a consumer who upgrades Mediator is covered. -->
-    <PackageReference Include="ZeroAlloc.Mediator" Version="7.0.3" />
+    <PackageReference Include="ZeroAlloc.Mediator" Version="7.0.5" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
@@ -25,7 +25,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <!-- CVE-2025-6965 / GHSA-2m69-gcr7-jv3q: pin the native SQLite binary (3.50.3) pulled
          transitively by Microsoft.Data.Sqlite / EF Core Sqlite (2.1.x is vulnerable). -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.50.3" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
     <!-- Server integration fixtures: the EF Core claim's re-checked conditional update can
          only be proven exclusive against real engines. -->
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />
@@ -43,12 +43,6 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.16" />
-    <!-- CVE-2026-84008 / GHSA-846f-f764-76mx and GHSA-2fmv-rv2c-59x7: EF Core SqlServer 10.0.12 pulls
-         Microsoft.Data.SqlClient 6.1.6 and so the vulnerable System.Security.Cryptography.Pkcs 9.0.11.
-         The latest EF Core 10.0.13 takes SqlClient 6.1.7, which still depends on Pkcs 9.0.11. Remove
-         this pin once Microsoft.EntityFrameworkCore.SqlServer depends on a patched Pkcs. -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />

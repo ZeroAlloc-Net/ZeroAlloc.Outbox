@@ -6,7 +6,7 @@
   <ItemGroup>
     <!-- src stays on the ZeroAlloc.Mediator 5.1.5 floor it ships with; the tests run against
          the newest major so a consumer who upgrades Mediator is covered. -->
-    <PackageReference Include="ZeroAlloc.Mediator" Version="7.0.3" />
+    <PackageReference Include="ZeroAlloc.Mediator" Version="7.0.5" />
     <PackageReference Include="ZeroAlloc.TestHelpers" Version="1.10.*">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>contentfiles;build</IncludeAssets>
@@ -22,19 +22,19 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <!-- CVE-2025-6965: override the native SQLite binary, matching the repo root. -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.50.3" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageReference Include="AdoNet.Async.Adapters" Version="2.0.1" />
     <!-- SQL Server integration fixture: the OFFSET/FETCH spelling and the DDL
          are only provably correct against a real engine. -->
     <PackageReference Include="Testcontainers.MsSql" Version="4.17.0" />
-    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
-    <!-- CVE-2026-84008 / GHSA-846f-f764-76mx and GHSA-2fmv-rv2c-59x7: Microsoft.Data.SqlClient 7.1.1,
-         the latest release, pulls the vulnerable System.Security.Cryptography.Pkcs 9.0.18. Remove
-         this pin once Microsoft.Data.SqlClient depends on a patched Pkcs. -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
+    <!-- GHSA-jhxf-6qff-p2jg, CVE-2026-128145: Microsoft.Data.SqlClient 8.0.0 depends on the
+         vulnerable Microsoft.Bcl.Cryptography 10.0.15. Test-only, so no shipped package changes.
+         Remove once SqlClient depends on 10.0.16 or later, or 11.0.1 or later. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" Condition="'$(TargetFramework)' != 'net11.0'" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" Condition="'$(TargetFramework)' == 'net11.0'" />
     <!-- PostgreSQL integration fixture: FOR UPDATE SKIP LOCKED can only be proven
          exclusive against a real engine. -->
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />
